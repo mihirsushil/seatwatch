@@ -25,5 +25,5 @@ UCSB class search and seat-availability alert service (unofficial student projec
    ```
 5. Log timestamped space availability snapshots to `data/` to measure API freshness and rate-limit behavior:
    ```zsh
-   python scripts/probe_ucsb.py --quarter 20271 --poll --interval 120 --cycles 10
+   python scripts/probe_ucsb.py --quarter 20271 --poll --page-size 100 --interval 120 --cycles 10
    ```

@@ -54,6 +54,17 @@ class ApiResponse:
     payload: Any
 
 
+@dataclass(frozen=True)
+class SpaceAvailabilityPages:
+    """Aggregated paginated response from /v3/classspaceavailability/{quarter}."""
+
+    responses: list[ApiResponse]
+    class_spaces: list[dict[str, Any]]
+    requested_page_size: int
+    reported_page_size: int | None
+    reported_total: int | None
+
+
 def _extract_diagnostic_headers(headers: httpx.Headers) -> dict[str, str]:
     """Keep only cache, timing, and rate-limit headers; never store auth headers."""
     selected: dict[str, str] = {}
@@ -192,10 +203,83 @@ class UCSBApiClient:
         quarter: str,
         *,
         enroll_code: str | None = None,
+        page_number: int | None = None,
+        page_size: int | None = None,
     ) -> ApiResponse:
-        """Query GET /v3/classspaceavailability/{quarter} for one or all sections."""
+        """Query GET /v3/classspaceavailability/{quarter} for one or a page of courses."""
         validated_quarter = validate_quarter(quarter)
-        params = None
+        params: dict[str, Any] = {}
         if enroll_code is not None:
-            params = {"enrollCode": _validate_enroll_code(enroll_code)}
-        return self._get(f"/v3/classspaceavailability/{validated_quarter}", params=params)
+            params["enrollCode"] = _validate_enroll_code(enroll_code)
+        if page_number is not None:
+            if page_number < 1:
+                raise ValueError("page_number must be >= 1.")
+            params["pageNumber"] = page_number
+        if page_size is not None:
+            if page_size < 1:
+                raise ValueError("page_size must be >= 1.")
+            params["pageSize"] = page_size
+        return self._get(
+            f"/v3/classspaceavailability/{validated_quarter}",
+            params=params or None,
+        )
+
+    def fetch_all_space_availability(
+        self,
+        quarter: str,
+        *,
+        page_size: int = 100,
+    ) -> SpaceAvailabilityPages:
+        """Fetch all pages of /v3/classspaceavailability/{quarter} for one quarter."""
+        if page_size < 1:
+            raise ValueError("page_size must be >= 1.")
+
+        responses: list[ApiResponse] = []
+        class_spaces: list[dict[str, Any]] = []
+        reported_page_size: int | None = None
+        reported_total: int | None = None
+        page_number = 1
+
+        while True:
+            response = self.get_space_availability(
+                quarter,
+                page_number=page_number,
+                page_size=page_size,
+            )
+            responses.append(response)
+            payload = response.payload
+
+            if isinstance(payload, list):
+                class_spaces.extend(item for item in payload if isinstance(item, dict))
+                reported_total = len(class_spaces)
+                break
+
+            if not isinstance(payload, dict) or not isinstance(payload.get("classSpaces"), list):
+                raise UCSBApiError(
+                    "Unexpected payload shape from /v3/classspaceavailability: "
+                    "expected dict with list 'classSpaces'.",
+                    endpoint=response.endpoint,
+                    status_code=response.status_code,
+                )
+
+            page_items = [item for item in payload["classSpaces"] if isinstance(item, dict)]
+            class_spaces.extend(page_items)
+
+            if isinstance(payload.get("pageSize"), int):
+                reported_page_size = payload["pageSize"]
+            if isinstance(payload.get("total"), int):
+                reported_total = payload["total"]
+
+            if not page_items:
+                break
+            if reported_total is None or len(class_spaces) >= reported_total:
+                break
+            page_number += 1
+
+        return SpaceAvailabilityPages(
+            responses=responses,
+            class_spaces=class_spaces,
+            requested_page_size=page_size,
+            reported_page_size=reported_page_size,
+            reported_total=reported_total,
+        )

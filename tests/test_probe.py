@@ -8,6 +8,8 @@ from pathlib import Path
 import httpx
 
 from scripts.probe_ucsb import (
+    count_records,
+    count_sections,
     extract_first_enroll_code,
     payload_digest,
     run_poll,
@@ -60,11 +62,73 @@ def test_run_smoke_saves_raw_responses(tmp_path: Path) -> None:
     assert saved["class_space_availability"]["payload"][0]["enrolledTotal"] == 30
 
 
+def test_count_records_and_sections_handles_class_spaces() -> None:
+    payload = {
+        "pageNumber": 1,
+        "pageSize": 10,
+        "total": 1,
+        "classSpaces": [
+            {
+                "courseId": "MATH 2B",
+                "classSpaceAvailabilities": [
+                    {"enrollCode": "29041", "enrolledTotal": 145, "maxEnroll": 145},
+                    {"enrollCode": "29058", "enrolledTotal": 24, "maxEnroll": 24},
+                ],
+            }
+        ],
+    }
+    assert count_records(payload) == 1
+    assert count_sections(payload["classSpaces"]) == 2
+
+
 def test_run_poll_writes_timestamped_jsonl_snapshots(tmp_path: Path) -> None:
     responses = iter(
         [
-            [{"enrollCode": "30112", "enrolledTotal": 30, "maxEnroll": 30}],
-            [{"enrollCode": "30112", "enrolledTotal": 29, "maxEnroll": 30}],
+            {
+                "pageNumber": 1,
+                "pageSize": 100,
+                "total": 2,
+                "classSpaces": [
+                    {
+                        "courseId": "MATH 2B",
+                        "classSpaceAvailabilities": [
+                            {"enrollCode": "29041", "enrolledTotal": 145, "maxEnroll": 145}
+                        ],
+                    }
+                ],
+            },
+            {
+                "pageNumber": 2,
+                "pageSize": 100,
+                "total": 2,
+                "classSpaces": [
+                    {
+                        "courseId": "MATH 8",
+                        "classSpaceAvailabilities": [
+                            {"enrollCode": "30112", "enrolledTotal": 30, "maxEnroll": 30}
+                        ],
+                    }
+                ],
+            },
+            {
+                "pageNumber": 1,
+                "pageSize": 100,
+                "total": 2,
+                "classSpaces": [
+                    {
+                        "courseId": "MATH 2B",
+                        "classSpaceAvailabilities": [
+                            {"enrollCode": "29041", "enrolledTotal": 144, "maxEnroll": 145}
+                        ],
+                    },
+                    {
+                        "courseId": "MATH 8",
+                        "classSpaceAvailabilities": [
+                            {"enrollCode": "30112", "enrolledTotal": 30, "maxEnroll": 30}
+                        ],
+                    },
+                ],
+            },
         ]
     )
 
@@ -78,6 +142,7 @@ def test_run_poll_writes_timestamped_jsonl_snapshots(tmp_path: Path) -> None:
         quarter="20271",
         interval_seconds=120.0,
         cycles=2,
+        page_size=100,
         output_dir=tmp_path,
         sleep_fn=sleeps.append,
     )
@@ -86,6 +151,10 @@ def test_run_poll_writes_timestamped_jsonl_snapshots(tmp_path: Path) -> None:
     assert len(lines) == 2
     first = json.loads(lines[0])
     second = json.loads(lines[1])
-    assert first["record_count"] == 1
+    assert first["pages_fetched"] == 2
+    assert first["course_count"] == 2
+    assert first["section_count"] == 2
+    assert first["reported_total"] == 2
+    assert second["pages_fetched"] == 1
     assert first["payload_sha256"] != second["payload_sha256"]
     assert sleeps == [120.0]

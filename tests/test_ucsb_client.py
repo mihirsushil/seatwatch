@@ -109,3 +109,54 @@ def test_client_raises_ucsb_api_error_on_http_error() -> None:
 
     assert exc_info.value.status_code == 429
     assert "/v3/classspaceavailability/20271" in exc_info.value.endpoint
+
+
+def test_fetch_all_space_availability_paginates_when_server_caps_page_size() -> None:
+    seen_pages: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        page = request.url.params.get("pageNumber", "1")
+        seen_pages.append(f"{page}:{request.url.params.get('pageSize')}")
+        if page == "1":
+            return httpx.Response(
+                200,
+                json={
+                    "pageNumber": 1,
+                    "pageSize": 2,
+                    "total": 3,
+                    "classSpaces": [
+                        {"courseId": "MATH 2B", "classSpaceAvailabilities": []},
+                        {"courseId": "MATH 3A", "classSpaceAvailabilities": []},
+                    ],
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "pageNumber": 2,
+                "pageSize": 2,
+                "total": 3,
+                "classSpaces": [
+                    {"courseId": "MATH 8", "classSpaceAvailabilities": []},
+                ],
+            },
+        )
+
+    client = UCSBApiClient("test-key", client=httpx.Client(transport=httpx.MockTransport(handler)))
+    snapshot = client.fetch_all_space_availability("20271", page_size=500)
+
+    assert seen_pages == ["1:500", "2:500"]
+    assert len(snapshot.responses) == 2
+    assert snapshot.requested_page_size == 500
+    assert snapshot.reported_page_size == 2
+    assert snapshot.reported_total == 3
+    assert [c["courseId"] for c in snapshot.class_spaces] == ["MATH 2B", "MATH 3A", "MATH 8"]
+
+
+def test_fetch_all_space_availability_rejects_unexpected_shape() -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"unexpected": []})
+
+    client = UCSBApiClient("test-key", client=httpx.Client(transport=httpx.MockTransport(handler)))
+    with pytest.raises(UCSBApiError, match="classSpaces"):
+        client.fetch_all_space_availability("20271")
