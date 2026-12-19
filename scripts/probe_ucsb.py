@@ -12,7 +12,12 @@ from pathlib import Path
 from typing import Any
 
 from seatwatch.config import ConfigError, load_settings
-from seatwatch.ucsb_client import ApiResponse, UCSBApiClient, UCSBApiError
+from seatwatch.ucsb_client import (
+    ApiResponse,
+    SpaceAvailabilityPages,
+    UCSBApiClient,
+    UCSBApiError,
+)
 
 DEFAULT_DATA_DIR = Path("data")
 
@@ -52,11 +57,21 @@ def count_records(payload: Any) -> int | None:
     if isinstance(payload, list):
         return len(payload)
     if isinstance(payload, dict):
-        for key in ("classes", "classSpaceAvailability", "items", "results"):
+        for key in ("classes", "classSpaces", "classSpaceAvailability", "items", "results"):
             value = payload.get(key)
             if isinstance(value, list):
                 return len(value)
     return None
+
+
+def count_sections(class_spaces: list[dict[str, Any]]) -> int:
+    """Count section entries nested under classSpaces course records."""
+    total = 0
+    for course in class_spaces:
+        sections = course.get("classSpaceAvailabilities")
+        if isinstance(sections, list):
+            total += len(sections)
+    return total
 
 
 def summarize_response(label: str, response: ApiResponse) -> str:
@@ -78,18 +93,30 @@ def summarize_response(label: str, response: ApiResponse) -> str:
     )
 
 
-def append_snapshot_jsonl(path: Path, response: ApiResponse, digest: str) -> None:
-    """Append one timestamped space availability snapshot as a JSONL record."""
+def append_snapshot_jsonl(
+    path: Path,
+    snapshot: SpaceAvailabilityPages,
+    digest: str,
+) -> None:
+    """Append one timestamped quarter-wide space availability snapshot as JSONL."""
     path.parent.mkdir(parents=True, exist_ok=True)
+    first = snapshot.responses[0]
+    last = snapshot.responses[-1]
     record = {
-        "fetched_at": response.fetched_at.isoformat(),
-        "endpoint": response.endpoint,
-        "status_code": response.status_code,
-        "elapsed_ms": response.elapsed_ms,
-        "headers": response.headers,
-        "record_count": count_records(response.payload),
+        "fetched_at": first.fetched_at.isoformat(),
+        "completed_at": last.fetched_at.isoformat(),
+        "endpoint": first.endpoint,
+        "status_code": last.status_code,
+        "pages_fetched": len(snapshot.responses),
+        "requested_page_size": snapshot.requested_page_size,
+        "reported_page_size": snapshot.reported_page_size,
+        "reported_total": snapshot.reported_total,
+        "elapsed_ms_total": round(sum(r.elapsed_ms for r in snapshot.responses), 2),
+        "headers": first.headers,
+        "course_count": len(snapshot.class_spaces),
+        "section_count": count_sections(snapshot.class_spaces),
         "payload_sha256": digest,
-        "payload": response.payload,
+        "class_spaces": snapshot.class_spaces,
     }
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record) + "\n")
@@ -158,19 +185,20 @@ def run_poll(
     quarter: str,
     interval_seconds: float,
     cycles: int,
+    page_size: int = 100,
     output_dir: Path,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Path:
-    """Poll quarter-wide space availability and log timestamped JSONL snapshots."""
+    """Poll quarter-wide space availability across all pages and log JSONL snapshots."""
     log_path = output_dir / f"space_snapshots_{quarter}.jsonl"
     previous_digest: str | None = None
     cycle = 0
 
     while cycles == 0 or cycle < cycles:
         cycle += 1
-        response = client.get_space_availability(quarter)
-        digest = payload_digest(response.payload)
-        append_snapshot_jsonl(log_path, response, digest)
+        snapshot = client.fetch_all_space_availability(quarter, page_size=page_size)
+        digest = payload_digest(snapshot.class_spaces)
+        append_snapshot_jsonl(log_path, snapshot, digest)
 
         if previous_digest is None:
             change_note = "initial"
@@ -180,11 +208,15 @@ def run_poll(
             change_note = "CHANGED"
         previous_digest = digest
 
-        count = count_records(response.payload)
+        first = snapshot.responses[0]
+        elapsed_total = round(sum(r.elapsed_ms for r in snapshot.responses), 2)
+        section_count = count_sections(snapshot.class_spaces)
         print(
-            f"[cycle {cycle}] fetched_at={response.fetched_at.isoformat()} "
-            f"status={response.status_code} elapsed={response.elapsed_ms}ms "
-            f"records={count} sha256={digest[:12]} state={change_note}"
+            f"[cycle {cycle}] fetched_at={first.fetched_at.isoformat()} "
+            f"pages={len(snapshot.responses)} page_size={snapshot.reported_page_size} "
+            f"courses={len(snapshot.class_spaces)}/{snapshot.reported_total} "
+            f"sections={section_count} elapsed={elapsed_total}ms "
+            f"sha256={digest[:12]} state={change_note}"
         )
 
         if cycles != 0 and cycle >= cycles:
@@ -244,6 +276,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=5,
         help="Number of --poll cycles to run; 0 means run until interrupted (default: 5).",
     )
+    parser.add_argument(
+        "--page-size",
+        type=int,
+        default=100,
+        help="Requested pageSize per --poll request (default: 100).",
+    )
     return parser
 
 
@@ -256,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--interval must be positive.")
     if args.cycles < 0:
         parser.error("--cycles must be >= 0.")
+    if args.page_size < 1:
+        parser.error("--page-size must be >= 1.")
 
     try:
         settings = load_settings()
@@ -285,6 +325,7 @@ def main(argv: list[str] | None = None) -> int:
                     quarter=quarter,
                     interval_seconds=args.interval,
                     cycles=args.cycles,
+                    page_size=args.page_size,
                     output_dir=args.output_dir,
                 )
     except (ConfigError, UCSBApiError, RuntimeError) as exc:
