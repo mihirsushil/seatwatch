@@ -1,6 +1,6 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useState } from "react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 
 interface SectionItem {
   quarter: string;
@@ -27,6 +27,16 @@ interface SectionsResponse {
   limit: number;
   offset: number;
   sections: SectionItem[];
+}
+
+interface CreateWatchResponse {
+  watch_id: number;
+  email: string;
+  email_verified: boolean;
+  quarter: string;
+  enroll_code: string;
+  course_id: string;
+  message: string;
 }
 
 interface FilterState {
@@ -115,6 +125,14 @@ export default function SearchPage() {
   const [result, setResult] = useState<SectionsResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const emailInputRef = useRef<HTMLInputElement>(null);
+  const [selectedSection, setSelectedSection] = useState<SectionItem | null>(null);
+  const [alertEmail, setAlertEmail] = useState("");
+  const [alertSubmitting, setAlertSubmitting] = useState(false);
+  const [alertError, setAlertError] = useState<string | null>(null);
+  const [alertSuccess, setAlertSuccess] = useState<string | null>(null);
 
   const fetchSections = useCallback(
     async (active: FilterState, targetOffset: number) => {
@@ -210,6 +228,56 @@ export default function SearchPage() {
     fetchSections(reset, 0);
   }
 
+  function openAlertDialog(section: SectionItem) {
+    setSelectedSection(section);
+    setAlertError(null);
+    setAlertSuccess(null);
+    dialogRef.current?.showModal();
+    requestAnimationFrame(() => emailInputRef.current?.focus());
+  }
+
+  function handleDialogClose() {
+    setAlertError(null);
+    setAlertSuccess(null);
+    setAlertSubmitting(false);
+  }
+
+  async function handleAlertSubmit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!selectedSection) return;
+
+    setAlertSubmitting(true);
+    setAlertError(null);
+    setAlertSuccess(null);
+
+    try {
+      const res = await fetch(`${API_BASE_URL}/watches`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          email: alertEmail,
+          quarter: selectedSection.quarter,
+          enroll_code: selectedSection.enroll_code,
+        }),
+      });
+      const payload = await res.json();
+      if (!res.ok) {
+        const detail = typeof payload?.detail === "string"
+          ? payload.detail
+          : "Could not save seat alert.";
+        throw new Error(detail);
+      }
+      const created = payload as CreateWatchResponse;
+      setAlertSuccess(created.message);
+    } catch (err) {
+      setAlertError(
+        err instanceof Error ? err.message : "Could not save seat alert."
+      );
+    } finally {
+      setAlertSubmitting(false);
+    }
+  }
+
   const total = result?.total ?? 0;
   const shownStart = total === 0 ? 0 : offset + 1;
   const shownEnd = Math.min(offset + (result?.sections.length ?? 0), total);
@@ -224,7 +292,7 @@ export default function SearchPage() {
         <div className="container header-inner">
           <span className="brand">SeatWatch</span>
           <p className="brand-subtitle">
-            UCSB cached course search &amp; live seat counts
+            UCSB cached course search &amp; live seat alerts
           </p>
         </div>
       </header>
@@ -440,34 +508,66 @@ export default function SearchPage() {
                 <th scope="col">Days &amp; Time</th>
                 <th scope="col">Instructor</th>
                 <th scope="col">Seats</th>
+                <th scope="col">Alert</th>
               </tr>
             </thead>
             <tbody>
               {!loading && result?.sections.length === 0 ? (
                 <tr>
-                  <td colSpan={6}>
+                  <td colSpan={7}>
                     No cached sections matched those filters. Try widening your time or day filters.
                   </td>
                 </tr>
               ) : (
-                result?.sections.map((section) => (
-                  <tr key={`${section.quarter}-${section.enroll_code}`}>
-                    <th scope="row">
-                      {section.course_id}
-                      <span className="course-sub">{section.title}</span>
-                    </th>
-                    <td data-label="Section">
-                      {section.section_code}
-                      {section.instruction_type ? ` (${section.instruction_type})` : ""}
-                    </td>
-                    <td data-label="Enroll Code" className="mono">
-                      {section.enroll_code}
-                    </td>
-                    <td data-label="Days & Time">{section.times}</td>
-                    <td data-label="Instructor">{section.instructor}</td>
-                    <td data-label="Seats">{renderStatusBadge(section)}</td>
-                  </tr>
-                ))
+                result?.sections.map((section) => {
+                  const isFullWatchable =
+                    !section.course_cancelled &&
+                    !section.class_closed &&
+                    section.max_enroll !== null &&
+                    section.open_seats === 0;
+
+                  return (
+                    <tr key={`${section.quarter}-${section.enroll_code}`}>
+                      <th scope="row">
+                        {section.course_id}
+                        <span className="course-sub">{section.title}</span>
+                      </th>
+                      <td data-label="Section">
+                        {section.section_code}
+                        {section.instruction_type ? ` (${section.instruction_type})` : ""}
+                      </td>
+                      <td data-label="Enroll Code" className="mono">
+                        {section.enroll_code}
+                      </td>
+                      <td data-label="Days & Time">{section.times}</td>
+                      <td data-label="Instructor">{section.instructor}</td>
+                      <td data-label="Seats">{renderStatusBadge(section)}</td>
+                      <td data-label="Alert">
+                        {isFullWatchable ? (
+                          <button
+                            type="button"
+                            className="btn-alert"
+                            onClick={() => openAlertDialog(section)}
+                            aria-label={`Alert me for ${section.course_id} section ${section.section_code}`}
+                          >
+                            Alert me
+                          </button>
+                        ) : section.open_seats > 0 ? (
+                          <a
+                            href="https://my.sa.ucsb.edu/gold/"
+                            target="_blank"
+                            rel="noreferrer"
+                            className="gold-link"
+                          >
+                            Register on GOLD
+                          </a>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
               )}
             </tbody>
           </table>
@@ -497,6 +597,74 @@ export default function SearchPage() {
           </div>
         )}
       </main>
+
+      <dialog
+        ref={dialogRef}
+        aria-labelledby="alert-dialog-title"
+        className="alert-dialog"
+        onClose={handleDialogClose}
+      >
+        <h1 id="alert-dialog-title" className="dialog-title">
+          Set Seat Alert
+        </h1>
+        {selectedSection && (
+          <p className="dialog-meta">
+            <strong>{selectedSection.course_id}</strong> &middot; Section{" "}
+            {selectedSection.section_code} (<span className="mono">{selectedSection.enroll_code}</span>)
+            <br />
+            {selectedSection.times} &middot; {selectedSection.instructor}
+          </p>
+        )}
+
+        <form onSubmit={handleAlertSubmit}>
+          <div className="field">
+            <label htmlFor="alert-email">Email address</label>
+            <span id="alert-email-hint" className="hint">
+              We&apos;ll send a one-click confirmation link. Only your email is stored.
+            </span>
+            <input
+              ref={emailInputRef}
+              id="alert-email"
+              name="email"
+              type="email"
+              autoComplete="email"
+              autoCorrect="off"
+              autoCapitalize="none"
+              spellCheck={false}
+              aria-describedby="alert-email-hint"
+              value={alertEmail}
+              onChange={(e) => setAlertEmail(e.target.value)}
+              placeholder="you@ucsb.edu"
+              required
+            />
+          </div>
+
+          {alertError && (
+            <div role="alert" className="alert-error" style={{ marginTop: "0.75rem", marginBottom: 0 }}>
+              {alertError}
+            </div>
+          )}
+
+          {alertSuccess && (
+            <div role="status" className="alert-success" style={{ marginTop: "0.75rem" }}>
+              {alertSuccess}
+            </div>
+          )}
+
+          <div className="actions-row" style={{ marginTop: "1rem" }}>
+            <button type="submit" className="btn-primary" disabled={alertSubmitting}>
+              {alertSubmitting ? "Saving..." : "Notify me"}
+            </button>
+            <button
+              type="button"
+              className="btn-secondary"
+              onClick={() => dialogRef.current?.close()}
+            >
+              Close
+            </button>
+          </div>
+        </form>
+      </dialog>
 
       <footer className="site-footer">
         <div className="container">

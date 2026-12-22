@@ -1,7 +1,8 @@
-"""FastAPI application exposing cached UCSB section search endpoints."""
+"""FastAPI application exposing UCSB section search and watch alert endpoints."""
 
 from __future__ import annotations
 
+import html
 from collections.abc import AsyncIterator, Iterator
 from contextlib import asynccontextmanager
 from datetime import time
@@ -10,17 +11,31 @@ from typing import Annotated, Literal
 import psycopg
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, ValidationError
 
 from seatwatch.config import ConfigError, Settings, load_settings, validate_quarter
 from seatwatch.db import apply_migrations, create_pool
+from seatwatch.email_sender import (
+    EmailSender,
+    EmailSendError,
+    build_email_sender,
+    build_verification_email,
+)
 from seatwatch.search import (
     SectionFilter,
     SectionsPage,
     list_departments,
     list_quarters,
     search_sections,
+)
+from seatwatch.watches import (
+    InvalidEmailError,
+    SectionNotFoundError,
+    confirm_email_token,
+    create_watch,
+    unsubscribe_by_token,
 )
 
 
@@ -43,6 +58,41 @@ class DepartmentsResponse(BaseModel):
     departments: list[str]
 
 
+class CreateWatchRequest(BaseModel):
+    """Payload submitted when tapping 'Alert me' on a section."""
+
+    email: str
+    quarter: str
+    enroll_code: str
+
+
+class CreateWatchResponse(BaseModel):
+    """Result returned when a watch is created or reactivated."""
+
+    watch_id: int
+    email: str
+    email_verified: bool
+    quarter: str
+    enroll_code: str
+    course_id: str
+    message: str
+
+
+def _render_status_page(*, title: str, heading: str, body: str, web_base_url: str) -> str:
+    safe_title = html.escape(title)
+    safe_heading = html.escape(heading)
+    safe_body = html.escape(body)
+    safe_url = html.escape(web_base_url, quote=True)
+    return (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        f"<title>{safe_title} | SeatWatch</title>"
+        "<style>body{font-family:system-ui,sans-serif;max-width:34rem;margin:4rem auto;"
+        "padding:0 1rem;color:#132033;line-height:1.5}a{color:#003660;font-weight:600}</style>"
+        f"</head><body><main><h1>{safe_heading}</h1><p>{safe_body}</p>"
+        f"<p><a href='{safe_url}'>Back to SeatWatch search</a></p></main></body></html>"
+    )
+
+
 def get_db_conn(request: Request) -> Iterator[psycopg.Connection]:
     """Yield a pooled PostgreSQL connection for the lifetime of a request."""
     pool: ConnectionPool = request.app.state.pool
@@ -50,7 +100,11 @@ def get_db_conn(request: Request) -> Iterator[psycopg.Connection]:
         yield conn
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    email_sender: EmailSender | None = None,
+) -> FastAPI:
     """Construct and configure the SeatWatch FastAPI application."""
     resolved = settings or load_settings(require_ucsb_key=False)
 
@@ -61,6 +115,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         pool = create_pool(database_url)
         app.state.pool = pool
         app.state.settings = resolved
+        app.state.email_sender = email_sender or build_email_sender(resolved)
         try:
             yield
         finally:
@@ -69,7 +124,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(
         title="SeatWatch API",
         version="0.1.0",
-        description="Search UCSB class sections and seat availability.",
+        description="Search UCSB class sections and subscribe to seat alerts.",
         lifespan=lifespan,
     )
     app.add_middleware(
@@ -145,6 +200,129 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ]
             raise HTTPException(status_code=422, detail=errors) from exc
         return search_sections(conn, filters)
+
+    @app.post("/watches", response_model=CreateWatchResponse, status_code=201)
+    def post_watch(
+        payload: CreateWatchRequest,
+        request: Request,
+        conn: Annotated[psycopg.Connection, Depends(get_db_conn)],
+    ) -> CreateWatchResponse:
+        try:
+            validated_quarter = validate_quarter(payload.quarter)
+            result = create_watch(
+                conn,
+                email=payload.email,
+                quarter=validated_quarter,
+                enroll_code=payload.enroll_code,
+            )
+        except (ConfigError, InvalidEmailError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except SectionNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+        if not result.email_verified and result.verify_token:
+            confirm_url = (
+                f"{resolved.app_base_url}/watches/confirm?token={result.verify_token}"
+            )
+            sender: EmailSender = request.app.state.email_sender
+            try:
+                sender.send(
+                    build_verification_email(
+                        to_email=result.email,
+                        confirm_url=confirm_url,
+                        course_id=result.course_id,
+                        enroll_code=result.enroll_code,
+                    )
+                )
+            except EmailSendError as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Watch saved, but failed to send confirmation email: {exc}",
+                ) from exc
+            message = (
+                f"Check {result.email} for a one-click confirmation link to activate "
+                f"alerts for {result.course_id} ({result.enroll_code})."
+            )
+        else:
+            message = (
+                f"Alert active for {result.course_id} ({result.enroll_code}). "
+                f"We'll email {result.email} if a seat opens."
+            )
+
+        return CreateWatchResponse(
+            watch_id=result.watch_id,
+            email=result.email,
+            email_verified=result.email_verified,
+            quarter=result.quarter,
+            enroll_code=result.enroll_code,
+            course_id=result.course_id,
+            message=message,
+        )
+
+    @app.get("/watches/confirm")
+    def confirm_watch_email(
+        conn: Annotated[psycopg.Connection, Depends(get_db_conn)],
+        token: str = Query(..., min_length=1),
+        format: Literal["html", "json"] = "html",
+    ) -> Response:
+        result = confirm_email_token(conn, token)
+        if result is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Invalid or already-used confirmation link.",
+            )
+        if format == "json":
+            return JSONResponse(
+                {
+                    "verified": True,
+                    "email": result.email,
+                    "active_watch_count": result.active_watch_count,
+                }
+            )
+        body_text = (
+            f"Your email ({result.email}) is verified. "
+            f"You now have {result.active_watch_count} active seat watch(es)."
+        )
+        return HTMLResponse(
+            _render_status_page(
+                title="Email Verified",
+                heading="Email confirmed!",
+                body=body_text,
+                web_base_url=resolved.web_base_url,
+            )
+        )
+
+    @app.get("/watches/unsubscribe")
+    def unsubscribe_watch(
+        conn: Annotated[psycopg.Connection, Depends(get_db_conn)],
+        token: str = Query(..., min_length=1),
+        format: Literal["html", "json"] = "html",
+    ) -> Response:
+        result = unsubscribe_by_token(conn, token)
+        if result is None:
+            raise HTTPException(status_code=404, detail="Invalid unsubscribe link.")
+        if format == "json":
+            return JSONResponse(
+                {
+                    "unsubscribed": True,
+                    "watch_id": result.watch_id,
+                    "quarter": result.quarter,
+                    "enroll_code": result.enroll_code,
+                    "course_id": result.course_id,
+                }
+            )
+        body_text = (
+            f"You have been unsubscribed from SeatWatch alerts for "
+            f"{result.course_id} (enroll code {result.enroll_code})."
+        )
+        return HTMLResponse(
+            _render_status_page(
+                title="Unsubscribed",
+                heading="Unsubscribed",
+                body=body_text,
+                web_base_url=resolved.web_base_url,
+            )
+        )
 
     return app
 
