@@ -363,6 +363,81 @@ tbody th {
   font-size: 0.88rem;
 }
 
+.btn-alert {
+  font: inherit;
+  font-size: 0.85rem;
+  font-weight: 600;
+  min-block-size: 36px;
+  padding: 0.35rem 0.75rem;
+  border-radius: 0.375rem;
+  border: 1px solid var(--navy);
+  background: var(--navy);
+  color: #ffffff;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn-alert:hover {
+  background: var(--navy-hover);
+}
+
+.gold-link {
+  color: var(--navy);
+  font-weight: 600;
+  font-size: 0.88rem;
+  white-space: nowrap;
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(19, 32, 51, 0.55);
+}
+
+.alert-dialog {
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  padding: 1.4rem;
+  max-inline-size: min(30rem, 92vw);
+  inline-size: 100%;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 18px 40px rgba(19, 32, 51, 0.2);
+}
+
+.alert-dialog[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+
+.dialog-title {
+  margin: 0;
+  font-size: 1.25rem;
+  line-height: 1.25;
+}
+
+.dialog-meta {
+  margin: 0;
+  padding: 0.7rem 0.85rem;
+  background: var(--surface-muted);
+  border-radius: 0.5rem;
+  font-size: 0.9rem;
+}
+
+.alert-success {
+  background: var(--open-bg);
+  color: var(--open-text);
+  border: 1px solid #b5e0c3;
+  border-radius: 0.5rem;
+  padding: 0.75rem 0.9rem;
+  font-size: 0.92rem;
+}
+
 @container (width < 680px) {
   table,
   thead,

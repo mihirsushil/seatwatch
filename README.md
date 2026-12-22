@@ -2,7 +2,7 @@
 
 UCSB class search and seat-availability alert service (unofficial student project; not affiliated with or endorsed by UCSB).
 
-## Local Setup (Week 1 + Week 2)
+## Local Setup (Weeks 1–3)
 
 1. Create a Python virtual environment and install dependencies:
    ```zsh
@@ -26,7 +26,12 @@ UCSB class search and seat-availability alert service (unofficial student projec
    ```zsh
    uvicorn seatwatch.api:app --reload
    ```
-6. Start the Next.js search UI in another terminal:
+6. Start the two background alert workers in separate terminals (omit `RESEND_API_KEY` in dev to write emails to `data/outbox_emails.jsonl`):
+   ```zsh
+   python scripts/run_poller.py --quarter 20271 --interval 120
+   python scripts/run_notifier.py
+   ```
+7. Start the Next.js UI in another terminal:
    ```zsh
    cd web
    npm install
@@ -36,10 +41,14 @@ UCSB class search and seat-availability alert service (unofficial student projec
 
 ## Checks & Probes
 
-- Lint and run unit + Postgres integration tests:
+- Lint and run unit + Postgres/Redis integration tests:
   ```zsh
   ruff check .
   pytest -v
+  ```
+- Frontend typecheck and build:
+  ```zsh
+  cd web && npm run typecheck && npm run build
   ```
 - Smoke-test all three UCSB Curriculums v3 endpoints:
   ```zsh
