@@ -15,6 +15,15 @@ build/
 !.env.example
 data/
 
+# Frontend (Next.js)
+web/node_modules/
+web/.next/
+web/out/
+web/.env*
+web/*.tsbuildinfo
+web/next-env.d.ts
+!web/.env.example
+
 # OS / Editors
 .DS_Store
 .vscode/

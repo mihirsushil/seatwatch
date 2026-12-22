@@ -86,7 +86,7 @@ def test_run_poll_writes_timestamped_jsonl_snapshots(tmp_path: Path) -> None:
         [
             {
                 "pageNumber": 1,
-                "pageSize": 100,
+                "pageSize": 1,
                 "total": 2,
                 "classSpaces": [
                     {
@@ -99,7 +99,7 @@ def test_run_poll_writes_timestamped_jsonl_snapshots(tmp_path: Path) -> None:
             },
             {
                 "pageNumber": 2,
-                "pageSize": 100,
+                "pageSize": 1,
                 "total": 2,
                 "classSpaces": [
                     {

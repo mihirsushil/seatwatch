@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -60,6 +61,17 @@ class SpaceAvailabilityPages:
 
     responses: list[ApiResponse]
     class_spaces: list[dict[str, Any]]
+    requested_page_size: int
+    reported_page_size: int | None
+    reported_total: int | None
+
+
+@dataclass(frozen=True)
+class ClassesPages:
+    """Aggregated paginated response from /v3/classes/search."""
+
+    responses: list[ApiResponse]
+    classes: list[dict[str, Any]]
     requested_page_size: int
     reported_page_size: int | None
     reported_total: int | None
@@ -224,6 +236,86 @@ class UCSBApiClient:
             params=params or None,
         )
 
+    def _fetch_all_pages(
+        self,
+        fetch_page: Callable[[int], ApiResponse],
+        *,
+        items_key: str,
+        page_size: int,
+    ) -> tuple[list[ApiResponse], list[dict[str, Any]], int | None, int | None]:
+        """Iterate paginated UCSB endpoints until all reported items are fetched."""
+        if page_size < 1:
+            raise ValueError("page_size must be >= 1.")
+
+        responses: list[ApiResponse] = []
+        items: list[dict[str, Any]] = []
+        reported_page_size: int | None = None
+        reported_total: int | None = None
+        page_number = 1
+
+        while True:
+            response = fetch_page(page_number)
+            responses.append(response)
+            payload = response.payload
+
+            if isinstance(payload, list):
+                items.extend(item for item in payload if isinstance(item, dict))
+                reported_total = len(items)
+                break
+
+            if not isinstance(payload, dict) or not isinstance(payload.get(items_key), list):
+                raise UCSBApiError(
+                    f"Unexpected payload shape from {response.endpoint}: "
+                    f"expected dict with list '{items_key}'.",
+                    endpoint=response.endpoint,
+                    status_code=response.status_code,
+                )
+
+            page_items = [item for item in payload[items_key] if isinstance(item, dict)]
+            items.extend(page_items)
+
+            if isinstance(payload.get("pageSize"), int):
+                reported_page_size = payload["pageSize"]
+            if isinstance(payload.get("total"), int):
+                reported_total = payload["total"]
+
+            effective_page_size = reported_page_size or len(page_items)
+            if not page_items or reported_total is None:
+                break
+            # Use page_number * effective_page_size so server-side omissions (e.g. 499/500)
+            # do not stop pagination prematurely on intermediate pages.
+            if page_number * effective_page_size >= reported_total:
+                break
+            page_number += 1
+
+        return responses, items, reported_page_size, reported_total
+
+    def fetch_all_classes(
+        self,
+        quarter: str,
+        *,
+        subject_code: str | None = None,
+        page_size: int = 500,
+    ) -> ClassesPages:
+        """Fetch all pages of /v3/classes/search for a quarter (and optional subject)."""
+        responses, classes, reported_page_size, reported_total = self._fetch_all_pages(
+            lambda page: self.search_classes(
+                quarter,
+                subject_code=subject_code,
+                page_number=page,
+                page_size=page_size,
+            ),
+            items_key="classes",
+            page_size=page_size,
+        )
+        return ClassesPages(
+            responses=responses,
+            classes=classes,
+            requested_page_size=page_size,
+            reported_page_size=reported_page_size,
+            reported_total=reported_total,
+        )
+
     def fetch_all_space_availability(
         self,
         quarter: str,
@@ -231,51 +323,15 @@ class UCSBApiClient:
         page_size: int = 100,
     ) -> SpaceAvailabilityPages:
         """Fetch all pages of /v3/classspaceavailability/{quarter} for one quarter."""
-        if page_size < 1:
-            raise ValueError("page_size must be >= 1.")
-
-        responses: list[ApiResponse] = []
-        class_spaces: list[dict[str, Any]] = []
-        reported_page_size: int | None = None
-        reported_total: int | None = None
-        page_number = 1
-
-        while True:
-            response = self.get_space_availability(
+        responses, class_spaces, reported_page_size, reported_total = self._fetch_all_pages(
+            lambda page: self.get_space_availability(
                 quarter,
-                page_number=page_number,
+                page_number=page,
                 page_size=page_size,
-            )
-            responses.append(response)
-            payload = response.payload
-
-            if isinstance(payload, list):
-                class_spaces.extend(item for item in payload if isinstance(item, dict))
-                reported_total = len(class_spaces)
-                break
-
-            if not isinstance(payload, dict) or not isinstance(payload.get("classSpaces"), list):
-                raise UCSBApiError(
-                    "Unexpected payload shape from /v3/classspaceavailability: "
-                    "expected dict with list 'classSpaces'.",
-                    endpoint=response.endpoint,
-                    status_code=response.status_code,
-                )
-
-            page_items = [item for item in payload["classSpaces"] if isinstance(item, dict)]
-            class_spaces.extend(page_items)
-
-            if isinstance(payload.get("pageSize"), int):
-                reported_page_size = payload["pageSize"]
-            if isinstance(payload.get("total"), int):
-                reported_total = payload["total"]
-
-            if not page_items:
-                break
-            if reported_total is None or len(class_spaces) >= reported_total:
-                break
-            page_number += 1
-
+            ),
+            items_key="classSpaces",
+            page_size=page_size,
+        )
         return SpaceAvailabilityPages(
             responses=responses,
             class_spaces=class_spaces,
