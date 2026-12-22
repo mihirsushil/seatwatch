@@ -13,6 +13,24 @@ jobs:
       matrix:
         python-version: ["3.11", "3.12"]
 
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: seatwatch
+          POSTGRES_PASSWORD: seatwatch
+          POSTGRES_DB: seatwatch
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DATABASE_URL: postgresql://seatwatch:seatwatch@localhost:5432/seatwatch
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -32,3 +50,26 @@ jobs:
 
       - name: Run test suite
         run: pytest -v
+
+  web-build:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install web dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Typecheck Next.js app
+        run: npm run typecheck
+
+      - name: Build Next.js app
+        run: npm run build

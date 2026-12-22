@@ -38,6 +38,7 @@ def test_load_settings_reads_valid_env_and_masks_secret(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     monkeypatch.delenv("UCSB_API_KEY", raising=False)
+    monkeypatch.delenv("UCSB_DEFAULT_QUARTER", raising=False)
     env_file = tmp_path / ".env"
     env_file.write_text(
         "UCSB_API_KEY=secret-test-key\nUCSB_DEFAULT_QUARTER=20272\n",
