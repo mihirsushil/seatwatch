@@ -1,7 +1,8 @@
-"""Parameterized PostgreSQL queries for searching cached UCSB sections."""
+"""Parameterized PostgreSQL queries for searching cached UCSB courses and sections."""
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, time
 from typing import Any, Literal
 
@@ -11,12 +12,16 @@ from pydantic import BaseModel, Field, field_validator
 from seatwatch.catalog_sync import CANONICAL_DAYS
 from seatwatch.config import ConfigError, validate_quarter
 
+GE_TOKEN_RE = re.compile(r"^[A-Z0-9]+$")
+
 
 class SectionFilter(BaseModel):
-    """Validated query parameters for GET /sections."""
+    """Validated query parameters for GET /sections and GET /courses."""
 
     quarter: str = "20271"
     dept: str | None = None
+    course_id: str | None = None
+    ge: list[str] = Field(default_factory=list)
     level: Literal["lower", "upper", "grad"] | None = None
     exclude_days: list[str] = Field(default_factory=list)
     start_after: time | None = None
@@ -25,7 +30,7 @@ class SectionFilter(BaseModel):
     q: str | None = None
     instruction_type: str | None = None
     only_open: bool = False
-    limit: int = Field(default=50, ge=1, le=200)
+    limit: int = Field(default=50, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
 
     @field_validator("quarter")
@@ -36,7 +41,7 @@ class SectionFilter(BaseModel):
         except ConfigError as exc:
             raise ValueError(str(exc)) from exc
 
-    @field_validator("dept", "instruction_type")
+    @field_validator("dept", "instruction_type", "course_id")
     @classmethod
     def _normalize_upper_optional(cls, value: str | None) -> str | None:
         if value is None:
@@ -51,6 +56,21 @@ class SectionFilter(BaseModel):
             return None
         cleaned = " ".join(value.split())
         return cleaned or None
+
+    @field_validator("ge")
+    @classmethod
+    def _validate_ge(cls, values: list[str]) -> list[str]:
+        normalized: list[str] = []
+        for raw in values:
+            for token in raw.split(","):
+                code = token.strip().upper()
+                if not code:
+                    continue
+                if not GE_TOKEN_RE.match(code):
+                    raise ValueError(f"Invalid GE code {code!r}: expected letters/digits.")
+                if code not in normalized:
+                    normalized.append(code)
+        return normalized
 
     @field_validator("exclude_days")
     @classmethod
@@ -106,6 +126,37 @@ class SectionsPage(BaseModel):
     sections: list[SectionRecord]
 
 
+class CourseSummary(BaseModel):
+    """Course-level summary aggregated across cached sections."""
+
+    quarter: str
+    course_id: str
+    dept: str
+    course_number: str
+    level: Literal["lower", "upper", "grad"]
+    title: str
+    units: float | None
+    ge_codes: list[str]
+    section_count: int
+    open_sections: int
+
+
+class CoursesPage(BaseModel):
+    """Paginated response returned by GET /courses."""
+
+    total: int
+    limit: int
+    offset: int
+    courses: list[CourseSummary]
+
+
+class GeCodeCount(BaseModel):
+    """Distinct GE code and number of courses satisfying it."""
+
+    code: str
+    course_count: int
+
+
 LATEST_SNAPSHOT_JOIN = """
 LEFT JOIN LATERAL (
     SELECT enrolled_total, max_enroll, open_seats, fetched_at
@@ -127,6 +178,18 @@ def _build_where_clause(filters: SectionFilter) -> tuple[str, list[Any], bool]:
     if filters.dept:
         clauses.append("s.dept = %s")
         params.append(filters.dept)
+
+    if filters.course_id:
+        clauses.append("UPPER(s.course_id) = %s")
+        params.append(filters.course_id)
+
+    if "ANY" in filters.ge:
+        clauses.append("cardinality(s.ge_codes) > 0")
+
+    specific_ge = [code for code in filters.ge if code != "ANY"]
+    if specific_ge:
+        clauses.append("s.ge_codes @> %s::text[]")
+        params.append(specific_ge)
 
     if filters.level:
         clauses.append("s.level = %s")
@@ -230,6 +293,88 @@ def search_sections(conn: psycopg.Connection[Any], filters: SectionFilter) -> Se
         offset=filters.offset,
         sections=sections,
     )
+
+
+def search_courses(conn: psycopg.Connection[Any], filters: SectionFilter) -> CoursesPage:
+    """Query cached courses aggregated across matching sections."""
+    where_sql, where_params, needs_snapshot_join = _build_where_clause(filters)
+    count_join = LATEST_SNAPSHOT_JOIN if needs_snapshot_join else ""
+
+    count_sql = f"""
+        SELECT COUNT(*) AS total
+        FROM (
+            SELECT 1
+            FROM sections s
+            {count_join}
+            WHERE {where_sql}
+            GROUP BY s.quarter, s.dept, s.course_id
+        ) sub
+    """
+
+    data_sql = f"""
+        SELECT
+            s.quarter,
+            s.course_id,
+            s.dept,
+            MIN(s.course_number) AS course_number,
+            MIN(s.level) AS level,
+            MIN(s.title) AS title,
+            MAX(s.units)::float8 AS units,
+            s.ge_codes,
+            COUNT(*) AS section_count,
+            COUNT(*) FILTER (
+                WHERE NOT s.class_closed
+                  AND NOT s.course_cancelled
+                  AND COALESCE(latest.open_seats, 0) > 0
+            ) AS open_sections,
+            MIN(s.course_num_int) AS sort_num
+        FROM sections s
+        {LATEST_SNAPSHOT_JOIN}
+        WHERE {where_sql}
+        GROUP BY s.quarter, s.dept, s.course_id, s.ge_codes
+        ORDER BY s.dept, sort_num NULLS LAST, s.course_id
+        LIMIT %s OFFSET %s
+    """
+
+    with conn.cursor() as cur:
+        cur.execute(count_sql, where_params)
+        count_row = cur.fetchone()
+        total = int(count_row["total"] if isinstance(count_row, dict) else count_row[0])
+
+        cur.execute(data_sql, [*where_params, filters.limit, filters.offset])
+        rows = cur.fetchall()
+
+    courses = [CourseSummary.model_validate(row) for row in rows]
+    return CoursesPage(
+        total=total,
+        limit=filters.limit,
+        offset=filters.offset,
+        courses=courses,
+    )
+
+
+def list_ge_codes(conn: psycopg.Connection[Any], quarter: str) -> list[GeCodeCount]:
+    """Return sorted distinct GE codes and matching course counts for a quarter."""
+    validated_quarter = validate_quarter(quarter)
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            SELECT g AS code, COUNT(DISTINCT s.course_id) AS course_count
+            FROM sections s, unnest(s.ge_codes) AS g
+            WHERE s.quarter = %s
+            GROUP BY g
+            ORDER BY g
+            """,
+            (validated_quarter,),
+        )
+        rows = cur.fetchall()
+    return [
+        GeCodeCount(
+            code=(row["code"] if isinstance(row, dict) else row[0]),
+            course_count=int(row["course_count"] if isinstance(row, dict) else row[1]),
+        )
+        for row in rows
+    ]
 
 
 def list_departments(conn: psycopg.Connection[Any], quarter: str) -> list[str]:

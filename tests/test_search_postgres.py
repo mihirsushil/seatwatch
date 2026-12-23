@@ -75,6 +75,7 @@ def _sample_ucsb_catalog() -> dict[str, object]:
                 "subjectArea": "MATH    ",
                 "objLevelCode": "U",
                 "unitsFixed": 5.0,
+                "generalEducation": [{"geCode": "C"}, {"geCode": "QNT"}],
                 "classSections": [
                     {
                         "enrollCode": "29041",
@@ -140,6 +141,11 @@ def _sample_ucsb_catalog() -> dict[str, object]:
                 "subjectArea": "ANTH    ",
                 "objLevelCode": "U",
                 "unitsFixed": 4.0,
+                "generalEducation": [
+                    {"geCode": "D"},
+                    {"geCode": "NWC"},
+                    {"geCode": "WRT"},
+                ],
                 "classSections": [
                     {
                         "enrollCode": "00455",
@@ -231,3 +237,39 @@ def test_get_sections_filters_and_closed_section_guard(pg_url: str) -> None:
         assert client.get("/sections", params={"quarter": "bad"}).status_code == 422
         bad_day = client.get("/sections", params={"quarter": "20271", "exclude_days": "X"})
         assert bad_day.status_code == 422
+        bad_ge = client.get("/sections", params={"quarter": "20271", "ge": "bad!"})
+        assert bad_ge.status_code == 422
+
+        # GE codes endpoint and filtering (single, multi, and ANY).
+        ge_res = client.get("/ge-codes", params={"quarter": "20271"})
+        assert ge_res.status_code == 200
+        assert ge_res.json()["ge_codes"] == [
+            {"code": "C", "course_count": 1},
+            {"code": "D", "course_count": 1},
+            {"code": "NWC", "course_count": 1},
+            {"code": "QNT", "course_count": 1},
+            {"code": "WRT", "course_count": 1},
+        ]
+
+        d_wrt = client.get("/sections", params={"quarter": "20271", "ge": ["D", "WRT"]})
+        assert [s["course_id"] for s in d_wrt.json()["sections"]] == ["ANTH 135"]
+
+        any_ge = client.get("/sections", params={"quarter": "20271", "ge": "ANY"})
+        assert {s["course_id"] for s in any_ge.json()["sections"]} == {"ANTH 135", "MATH 2B"}
+
+        # Course directory aggregation and exact course_id filtering.
+        courses_res = client.get("/courses", params={"quarter": "20271"})
+        assert courses_res.status_code == 200
+        courses_body = courses_res.json()
+        assert courses_body["total"] == 3
+        by_course = {c["course_id"]: c for c in courses_body["courses"]}
+        assert by_course["MATH 108A"]["section_count"] == 2
+        assert by_course["MATH 108A"]["open_sections"] == 2
+        assert by_course["ANTH 135"]["open_sections"] == 0
+        assert by_course["MATH 2B"]["ge_codes"] == ["C", "QNT"]
+
+        exact_course = client.get(
+            "/sections",
+            params={"quarter": "20271", "course_id": "MATH 2B"},
+        )
+        assert [s["enroll_code"] for s in exact_course.json()["sections"]] == ["29041"]
