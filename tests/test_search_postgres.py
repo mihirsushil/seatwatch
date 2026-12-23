@@ -10,6 +10,7 @@ import httpx
 import psycopg
 import pytest
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 
 from seatwatch.api import create_app
 from seatwatch.catalog_sync import sync_quarter_catalog
@@ -273,3 +274,240 @@ def test_get_sections_filters_and_closed_section_guard(pg_url: str) -> None:
             params={"quarter": "20271", "course_id": "MATH 2B"},
         )
         assert [s["enroll_code"] for s in exact_course.json()["sections"]] == ["29041"]
+
+
+def test_delivery_mode_filtering_and_course_aggregation(pg_url: str) -> None:
+    payload: dict[str, object] = {
+        "pageNumber": 1,
+        "pageSize": 500,
+        "total": 4,
+        "classes": [
+            {
+                "quarter": "20271",
+                "courseId": "CMPSC   130A ",
+                "title": "DATA STRUCT ALGOR",
+                "subjectArea": "CMPSC   ",
+                "objLevelCode": "U",
+                "unitsFixed": 4.0,
+                "onLineCourse": False,
+                "classSections": [
+                    {
+                        "enrollCode": "41001",
+                        "section": "0100",
+                        "typeInstruction": "LEC",
+                        "enrolledTotal": 50,
+                        "maxEnroll": 80,
+                        "classClosed": None,
+                        "courseCancelled": None,
+                        "timeLocations": [
+                            {
+                                "days": "M W    ",
+                                "beginTime": "11:00",
+                                "endTime": "12:15",
+                                "building": "WEBB",
+                                "room": "1100",
+                            }
+                        ],
+                        "instructors": [
+                            {"instructor": "SURI S", "functionCode": "Teaching and in charge"}
+                        ],
+                    }
+                ],
+            },
+            {
+                "quarter": "20271",
+                "courseId": "WRIT     2E  ",
+                "title": "ACAD WRITING ONLINE",
+                "subjectArea": "WRIT    ",
+                "objLevelCode": "L",
+                "unitsFixed": 4.0,
+                "onLineCourse": True,
+                "classSections": [
+                    {
+                        "enrollCode": "42001",
+                        "section": "0100",
+                        "typeInstruction": "LEC",
+                        "enrolledTotal": 18,
+                        "maxEnroll": 24,
+                        "classClosed": None,
+                        "courseCancelled": None,
+                        "timeLocations": [
+                            {
+                                "days": None,
+                                "beginTime": None,
+                                "endTime": None,
+                                "building": "ON",
+                                "room": "ASYNC",
+                            }
+                        ],
+                        "instructors": [
+                            {"instructor": "STAFF", "functionCode": "Teaching and in charge"}
+                        ],
+                    }
+                ],
+            },
+            {
+                "quarter": "20271",
+                "courseId": "CHIN      2  ",
+                "title": "ELEM CHINESE",
+                "subjectArea": "CHIN    ",
+                "objLevelCode": "L",
+                "unitsFixed": 5.0,
+                "onLineCourse": False,
+                "classSections": [
+                    {
+                        "enrollCode": "43001",
+                        "section": "0100",
+                        "typeInstruction": "LEC",
+                        "enrolledTotal": 12,
+                        "maxEnroll": 20,
+                        "classClosed": None,
+                        "courseCancelled": None,
+                        "timeLocations": [
+                            {
+                                "days": "M W    ",
+                                "beginTime": "09:00",
+                                "endTime": "09:50",
+                                "building": "HSSB",
+                                "room": "2251",
+                            },
+                            {
+                                "days": None,
+                                "beginTime": None,
+                                "endTime": None,
+                                "building": "ON",
+                                "room": "ASYNC",
+                            },
+                        ],
+                        "instructors": [
+                            {"instructor": "CHEN L", "functionCode": "Teaching and in charge"}
+                        ],
+                    }
+                ],
+            },
+            {
+                "quarter": "20271",
+                "courseId": "GEOG   W 176A",
+                "title": "GEOGRAPHIC INFO SYS",
+                "subjectArea": "GEOG    ",
+                "objLevelCode": "U",
+                "unitsFixed": 5.0,
+                "onLineCourse": True,
+                "classSections": [
+                    {
+                        "enrollCode": "44001",
+                        "section": "0100",
+                        "typeInstruction": "LEC",
+                        "enrolledTotal": 60,
+                        "maxEnroll": 75,
+                        "classClosed": None,
+                        "courseCancelled": None,
+                        "timeLocations": [
+                            {
+                                "days": None,
+                                "beginTime": None,
+                                "endTime": None,
+                                "building": "ON",
+                                "room": "ASYNC",
+                            }
+                        ],
+                        "instructors": [
+                            {"instructor": "JANOWICZ K", "functionCode": "Teaching and in charge"}
+                        ],
+                    },
+                    {
+                        "enrollCode": "44002",
+                        "section": "0101",
+                        "typeInstruction": "LAB",
+                        "enrolledTotal": 20,
+                        "maxEnroll": 25,
+                        "classClosed": None,
+                        "courseCancelled": None,
+                        "timeLocations": [
+                            {
+                                "days": "  T    ",
+                                "beginTime": "14:00",
+                                "endTime": "15:50",
+                                "building": "ELLSN",
+                                "room": "2616",
+                            }
+                        ],
+                        "instructors": [
+                            {"instructor": "TA KIM", "functionCode": "Teaching but not in charge"}
+                        ],
+                    },
+                ],
+            },
+        ],
+    }
+
+    transport = httpx.MockTransport(lambda _request: httpx.Response(200, json=payload))
+    http_client = httpx.Client(transport=transport, base_url="https://api.ucsb.edu")
+    ucsb_client = UCSBApiClient("test-key", client=http_client)
+    try:
+        with psycopg.connect(pg_url) as conn:
+            stats = sync_quarter_catalog(conn, ucsb_client, "20271")
+            assert stats.sections_upserted == 5
+    finally:
+        ucsb_client.close()
+        http_client.close()
+
+    with TestClient(create_app(Settings(database_url=SecretStr(pg_url)))) as client:
+        in_person_sections = client.get(
+            "/sections",
+            params={"quarter": "20271", "delivery_mode": "in_person"},
+        )
+        assert in_person_sections.status_code == 200
+        assert [s["enroll_code"] for s in in_person_sections.json()["sections"]] == ["41001"]
+        assert in_person_sections.json()["sections"][0]["delivery_mode"] == "in_person"
+
+        online_sections = client.get(
+            "/sections",
+            params={"quarter": "20271", "delivery_mode": "online"},
+        )
+        assert online_sections.status_code == 200
+        online_rows = online_sections.json()["sections"]
+        assert sorted(s["enroll_code"] for s in online_rows) == ["42001", "44001"]
+        assert any(s["times"] == "Online (Async)" for s in online_rows)
+
+        hybrid_sections = client.get(
+            "/sections",
+            params={"quarter": "20271", "delivery_mode": "hybrid"},
+        )
+        assert hybrid_sections.status_code == 200
+        assert sorted(s["enroll_code"] for s in hybrid_sections.json()["sections"]) == [
+            "43001",
+            "44002",
+        ]
+
+        online_courses = client.get(
+            "/courses",
+            params={"quarter": "20271", "delivery_mode": "online"},
+        )
+        assert online_courses.status_code == 200
+        assert [c["course_id"] for c in online_courses.json()["courses"]] == ["WRIT 2E"]
+
+        hybrid_courses = client.get(
+            "/courses",
+            params={"quarter": "20271", "delivery_mode": "hybrid"},
+        )
+        assert hybrid_courses.status_code == 200
+        assert sorted(c["course_id"] for c in hybrid_courses.json()["courses"]) == [
+            "CHIN 2",
+            "GEOG W 176A",
+        ]
+
+        assert (
+            client.get(
+                "/sections",
+                params={"quarter": "20271", "delivery_mode": "async"},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.get(
+                "/courses",
+                params={"quarter": "20271", "delivery_mode": "async"},
+            ).status_code
+            == 422
+        )

@@ -2,6 +2,8 @@
 
 import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
 
+type DeliveryMode = "in_person" | "online" | "hybrid";
+
 interface SectionItem {
   quarter: string;
   enroll_code: string;
@@ -16,6 +18,7 @@ interface SectionItem {
   times: string;
   instructor: string;
   ge_codes: string[];
+  delivery_mode: DeliveryMode;
   max_enroll: number | null;
   enrolled_total: number | null;
   open_seats: number;
@@ -32,6 +35,7 @@ interface CourseItem {
   title: string;
   units: number | null;
   ge_codes: string[];
+  delivery_mode: DeliveryMode;
   section_count: number;
   open_sections: number;
 }
@@ -71,6 +75,7 @@ interface FilterState {
   dept: string;
   courseId: string;
   ge: string;
+  deliveryMode: string;
   level: string;
   startAfter: string;
   endBefore: string;
@@ -91,6 +96,7 @@ const DEFAULT_FILTERS: FilterState = {
   dept: "",
   courseId: "",
   ge: "",
+  deliveryMode: "",
   level: "",
   startAfter: "",
   endBefore: "",
@@ -112,6 +118,13 @@ const LEVEL_OPTIONS = [
   { value: "lower", label: "Lower-div (1–99)" },
   { value: "upper", label: "Upper-div (100–199)" },
   { value: "grad", label: "Grad (200+)" },
+] as const;
+
+const DELIVERY_OPTIONS = [
+  { value: "", label: "All formats" },
+  { value: "in_person", label: "In-person" },
+  { value: "online", label: "Online" },
+  { value: "hybrid", label: "Hybrid" },
 ] as const;
 
 const GE_LABELS: Record<string, string> = {
@@ -161,6 +174,7 @@ function buildSearchParams(active: FilterState, targetOffset: number): URLSearch
   if (active.dept.trim()) params.set("dept", active.dept.trim());
   if (active.courseId.trim()) params.set("course_id", active.courseId.trim());
   if (active.ge) params.append("ge", active.ge);
+  if (active.deliveryMode) params.set("delivery_mode", active.deliveryMode);
   if (active.level) params.set("level", active.level);
   if (active.startAfter) params.set("start_after", active.startAfter);
   if (active.endBefore) params.set("end_before", active.endBefore);
@@ -203,6 +217,16 @@ function renderGePills(geCodes: string[]) {
       ))}
     </div>
   );
+}
+
+function renderDeliveryBadge(mode: DeliveryMode) {
+  if (mode === "online") {
+    return <span className="badge badge-online">Online</span>;
+  }
+  if (mode === "hybrid") {
+    return <span className="badge badge-hybrid">Hybrid</span>;
+  }
+  return <span className="badge badge-in-person">In-person</span>;
 }
 
 export default function SearchPage() {
@@ -302,8 +326,9 @@ export default function SearchPage() {
       });
       if (filters.dept.trim()) params.set("dept", filters.dept.trim());
       if (filters.ge) params.append("ge", filters.ge);
+      if (filters.deliveryMode) params.set("delivery_mode", filters.deliveryMode);
       try {
-        const res = await fetch(`${API_BASE_URL}/courses?${params.toString()}`);
+        const res = await fetch(`${API_BASE_URL}/${"courses"}?${params.toString()}`);
         if (!active || !res.ok) return;
         const data: CoursesResponse = await res.json();
         setCourseSuggestions(data.courses);
@@ -315,7 +340,7 @@ export default function SearchPage() {
     return () => {
       active = false;
     };
-  }, [filters.quarter, filters.dept, filters.ge]);
+  }, [filters.quarter, filters.dept, filters.ge, filters.deliveryMode]);
 
   useEffect(() => {
     runSearch("courses", DEFAULT_FILTERS, 0);
@@ -440,7 +465,7 @@ export default function SearchPage() {
           Browse &amp; Search UCSB Classes
         </h1>
         <p className="page-intro">
-          Browse the full quarter catalog or filter by department, GE requirement, level, and meeting times.
+          Browse the full quarter catalog or filter by department, GE requirement, level, format, and meeting times.
         </p>
 
         <search className="filter-card">
@@ -598,6 +623,29 @@ export default function SearchPage() {
               </fieldset>
 
               <fieldset className="control-fieldset">
+                <legend>Format</legend>
+                <div className="choice-list">
+                  {DELIVERY_OPTIONS.map((opt) => (
+                    <label key={opt.value || "all"} className="choice-item">
+                      <input
+                        type="radio"
+                        name="delivery_mode"
+                        value={opt.value}
+                        checked={filters.deliveryMode === opt.value}
+                        onChange={(e) =>
+                          setFilters((prev) => ({
+                            ...prev,
+                            deliveryMode: e.target.value,
+                          }))
+                        }
+                      />
+                      <span>{opt.label}</span>
+                    </label>
+                  ))}
+                </div>
+              </fieldset>
+
+              <fieldset className="control-fieldset">
                 <legend>Exclude meeting days</legend>
                 <div className="choice-list">
                   {DAY_OPTIONS.map((day) => (
@@ -712,6 +760,7 @@ export default function SearchPage() {
                 <tr>
                   <th scope="col">Course</th>
                   <th scope="col">GE Areas</th>
+                  <th scope="col">Format</th>
                   <th scope="col">Level</th>
                   <th scope="col">Units</th>
                   <th scope="col">Sections</th>
@@ -721,8 +770,8 @@ export default function SearchPage() {
               <tbody>
                 {!loading && coursesResult?.courses.length === 0 ? (
                   <tr>
-                    <td colSpan={6}>
-                      No courses matched those filters. Try widening your GE, department, or time filters.
+                    <td colSpan={7}>
+                      No courses matched those filters. Try widening your GE, department, format, or time filters.
                     </td>
                   </tr>
                 ) : (
@@ -734,6 +783,9 @@ export default function SearchPage() {
                       </th>
                       <td data-label="GE Areas">
                         {course.ge_codes.length > 0 ? renderGePills(course.ge_codes) : "—"}
+                      </td>
+                      <td data-label="Format">
+                        {renderDeliveryBadge(course.delivery_mode)}
                       </td>
                       <td data-label="Level">{course.level}</td>
                       <td data-label="Units">
@@ -771,6 +823,7 @@ export default function SearchPage() {
                 <tr>
                   <th scope="col">Course</th>
                   <th scope="col">Section</th>
+                  <th scope="col">Format</th>
                   <th scope="col">Enroll Code</th>
                   <th scope="col">Days &amp; Time</th>
                   <th scope="col">Instructor</th>
@@ -781,8 +834,8 @@ export default function SearchPage() {
               <tbody>
                 {!loading && sectionsResult?.sections.length === 0 ? (
                   <tr>
-                    <td colSpan={7}>
-                      No cached sections matched those filters. Try widening your time or day filters.
+                    <td colSpan={8}>
+                      No cached sections matched those filters. Try widening your format, time, or day filters.
                     </td>
                   </tr>
                 ) : (
@@ -803,6 +856,9 @@ export default function SearchPage() {
                         <td data-label="Section">
                           {section.section_code}
                           {section.instruction_type ? ` (${section.instruction_type})` : ""}
+                        </td>
+                        <td data-label="Format">
+                          {renderDeliveryBadge(section.delivery_mode)}
                         </td>
                         <td data-label="Enroll Code" className="mono">
                           {section.enroll_code}

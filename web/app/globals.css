@@ -507,6 +507,27 @@ dialog::backdrop {
   padding: 0 0.2rem;
 }
 
+.badge-in-person,
+.badge-online,
+.badge-hybrid {
+  white-space: nowrap;
+}
+
+.badge-in-person {
+  background: #edf2f7;
+  color: #1f2937;
+}
+
+.badge-online {
+  background: #e0f2fe;
+  color: #075985;
+}
+
+.badge-hybrid {
+  background: #f3e8ff;
+  color: #6b21a8;
+}
+
 @container (width < 680px) {
   table,
   thead,
