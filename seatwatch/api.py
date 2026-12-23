@@ -24,10 +24,14 @@ from seatwatch.email_sender import (
     build_verification_email,
 )
 from seatwatch.search import (
+    CoursesPage,
+    GeCodeCount,
     SectionFilter,
     SectionsPage,
     list_departments,
+    list_ge_codes,
     list_quarters,
+    search_courses,
     search_sections,
 )
 from seatwatch.watches import (
@@ -56,6 +60,55 @@ class DepartmentsResponse(BaseModel):
 
     quarter: str
     departments: list[str]
+
+
+class GeCodesResponse(BaseModel):
+    """Distinct GE codes cached for a quarter."""
+
+    quarter: str
+    ge_codes: list[GeCodeCount]
+
+
+def _parse_section_filters(
+    *,
+    quarter: str,
+    dept: str | None,
+    course_id: str | None,
+    ge: list[str] | None,
+    level: Literal["lower", "upper", "grad"] | None,
+    exclude_days: list[str] | None,
+    start_after: time | None,
+    end_before: time | None,
+    instructor: str | None,
+    q: str | None,
+    instruction_type: str | None,
+    only_open: bool,
+    limit: int,
+    offset: int,
+) -> SectionFilter:
+    try:
+        return SectionFilter(
+            quarter=quarter,
+            dept=dept,
+            course_id=course_id,
+            ge=ge or [],
+            level=level,
+            exclude_days=exclude_days or [],
+            start_after=start_after,
+            end_before=end_before,
+            instructor=instructor,
+            q=q,
+            instruction_type=instruction_type,
+            only_open=only_open,
+            limit=limit,
+            offset=offset,
+        )
+    except ValidationError as exc:
+        errors = [
+            {"loc": list(err["loc"]), "msg": err["msg"], "type": err["type"]}
+            for err in exc.errors()
+        ]
+        raise HTTPException(status_code=422, detail=errors) from exc
 
 
 class CreateWatchRequest(BaseModel):
@@ -162,11 +215,27 @@ def create_app(
             departments=list_departments(conn, validated_quarter),
         )
 
-    @app.get("/sections", response_model=SectionsPage)
-    def get_sections(
+    @app.get("/ge-codes", response_model=GeCodesResponse)
+    def ge_codes(
+        conn: Annotated[psycopg.Connection, Depends(get_db_conn)],
+        quarter: str = resolved.ucsb_default_quarter,
+    ) -> GeCodesResponse:
+        try:
+            validated_quarter = validate_quarter(quarter)
+        except ConfigError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return GeCodesResponse(
+            quarter=validated_quarter,
+            ge_codes=list_ge_codes(conn, validated_quarter),
+        )
+
+    @app.get("/courses", response_model=CoursesPage)
+    def get_courses(
         conn: Annotated[psycopg.Connection, Depends(get_db_conn)],
         quarter: str = resolved.ucsb_default_quarter,
         dept: str | None = None,
+        course_id: str | None = None,
+        ge: Annotated[list[str] | None, Query()] = None,
         level: Literal["lower", "upper", "grad"] | None = None,
         exclude_days: Annotated[list[str] | None, Query()] = None,
         start_after: time | None = None,
@@ -175,30 +244,61 @@ def create_app(
         q: str | None = None,
         instruction_type: str | None = None,
         only_open: bool = False,
-        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+        limit: Annotated[int, Query(ge=1, le=500)] = 50,
+        offset: Annotated[int, Query(ge=0)] = 0,
+    ) -> CoursesPage:
+        filters = _parse_section_filters(
+            quarter=quarter,
+            dept=dept,
+            course_id=course_id,
+            ge=ge,
+            level=level,
+            exclude_days=exclude_days,
+            start_after=start_after,
+            end_before=end_before,
+            instructor=instructor,
+            q=q,
+            instruction_type=instruction_type,
+            only_open=only_open,
+            limit=limit,
+            offset=offset,
+        )
+        return search_courses(conn, filters)
+
+    @app.get("/sections", response_model=SectionsPage)
+    def get_sections(
+        conn: Annotated[psycopg.Connection, Depends(get_db_conn)],
+        quarter: str = resolved.ucsb_default_quarter,
+        dept: str | None = None,
+        course_id: str | None = None,
+        ge: Annotated[list[str] | None, Query()] = None,
+        level: Literal["lower", "upper", "grad"] | None = None,
+        exclude_days: Annotated[list[str] | None, Query()] = None,
+        start_after: time | None = None,
+        end_before: time | None = None,
+        instructor: str | None = None,
+        q: str | None = None,
+        instruction_type: str | None = None,
+        only_open: bool = False,
+        limit: Annotated[int, Query(ge=1, le=500)] = 50,
         offset: Annotated[int, Query(ge=0)] = 0,
     ) -> SectionsPage:
-        try:
-            filters = SectionFilter(
-                quarter=quarter,
-                dept=dept,
-                level=level,
-                exclude_days=exclude_days or [],
-                start_after=start_after,
-                end_before=end_before,
-                instructor=instructor,
-                q=q,
-                instruction_type=instruction_type,
-                only_open=only_open,
-                limit=limit,
-                offset=offset,
-            )
-        except ValidationError as exc:
-            errors = [
-                {"loc": list(err["loc"]), "msg": err["msg"], "type": err["type"]}
-                for err in exc.errors()
-            ]
-            raise HTTPException(status_code=422, detail=errors) from exc
+        filters = _parse_section_filters(
+            quarter=quarter,
+            dept=dept,
+            course_id=course_id,
+            ge=ge,
+            level=level,
+            exclude_days=exclude_days,
+            start_after=start_after,
+            end_before=end_before,
+            instructor=instructor,
+            q=q,
+            instruction_type=instruction_type,
+            only_open=only_open,
+            limit=limit,
+            offset=offset,
+        )
         return search_sections(conn, filters)
 
     @app.post("/watches", response_model=CreateWatchResponse, status_code=201)

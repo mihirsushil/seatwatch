@@ -15,6 +15,7 @@ interface SectionItem {
   days: string;
   times: string;
   instructor: string;
+  ge_codes: string[];
   max_enroll: number | null;
   enrolled_total: number | null;
   open_seats: number;
@@ -22,11 +23,36 @@ interface SectionItem {
   course_cancelled: boolean;
 }
 
+interface CourseItem {
+  quarter: string;
+  course_id: string;
+  dept: string;
+  course_number: string;
+  level: "lower" | "upper" | "grad";
+  title: string;
+  units: number | null;
+  ge_codes: string[];
+  section_count: number;
+  open_sections: number;
+}
+
+interface GeCodeItem {
+  code: string;
+  course_count: number;
+}
+
 interface SectionsResponse {
   total: number;
   limit: number;
   offset: number;
   sections: SectionItem[];
+}
+
+interface CoursesResponse {
+  total: number;
+  limit: number;
+  offset: number;
+  courses: CourseItem[];
 }
 
 interface CreateWatchResponse {
@@ -43,6 +69,8 @@ interface FilterState {
   quarter: string;
   q: string;
   dept: string;
+  courseId: string;
+  ge: string;
   level: string;
   startAfter: string;
   endBefore: string;
@@ -50,6 +78,8 @@ interface FilterState {
   excludeDays: string[];
   onlyOpen: boolean;
 }
+
+type ViewMode = "courses" | "sections";
 
 const API_BASE_URL = (
   process.env.NEXT_PUBLIC_API_URL ?? "http://127.0.0.1:8000"
@@ -59,6 +89,8 @@ const DEFAULT_FILTERS: FilterState = {
   quarter: "20271",
   q: "",
   dept: "",
+  courseId: "",
+  ge: "",
   level: "",
   startAfter: "",
   endBefore: "",
@@ -82,6 +114,24 @@ const LEVEL_OPTIONS = [
   { value: "grad", label: "Grad (200+)" },
 ] as const;
 
+const GE_LABELS: Record<string, string> = {
+  A1: "Area A1 — English Reading & Comp 1",
+  A2: "Area A2 — English Reading & Comp 2",
+  B: "Area B — Foreign Language",
+  C: "Area C — Science, Math & Tech",
+  D: "Area D — Social Sciences",
+  E: "Area E — Culture & Thought",
+  F: "Area F — Arts",
+  G: "Area G — Literature",
+  H: "Area H — Foreign Language",
+  AMH: "AMH — American History & Institutions",
+  ETH: "ETH — Ethnicity",
+  EUR: "EUR — European Traditions",
+  NWC: "NWC — World Cultures",
+  QNT: "QNT — Quantitative Relationships",
+  WRT: "WRT — Writing",
+};
+
 const PAGE_SIZE = 50;
 
 function formatQuarterLabel(quarter: string): string {
@@ -94,6 +144,32 @@ function formatQuarterLabel(quarter: string): string {
   };
   const term = termMap[quarter.slice(4, 5)] ?? "Quarter";
   return `${term} ${year} (${quarter})`;
+}
+
+function formatGeLabel(item: GeCodeItem): string {
+  const name = GE_LABELS[item.code] ?? item.code;
+  return `${name} (${item.course_count})`;
+}
+
+function buildSearchParams(active: FilterState, targetOffset: number): URLSearchParams {
+  const params = new URLSearchParams({
+    quarter: active.quarter,
+    limit: String(PAGE_SIZE),
+    offset: String(targetOffset),
+  });
+  if (active.q.trim()) params.set("q", active.q.trim());
+  if (active.dept.trim()) params.set("dept", active.dept.trim());
+  if (active.courseId.trim()) params.set("course_id", active.courseId.trim());
+  if (active.ge) params.append("ge", active.ge);
+  if (active.level) params.set("level", active.level);
+  if (active.startAfter) params.set("start_after", active.startAfter);
+  if (active.endBefore) params.set("end_before", active.endBefore);
+  if (active.instructor.trim()) params.set("instructor", active.instructor.trim());
+  if (active.onlyOpen) params.set("only_open", "true");
+  for (const day of active.excludeDays) {
+    params.append("exclude_days", day);
+  }
+  return params;
 }
 
 function renderStatusBadge(section: SectionItem) {
@@ -116,13 +192,30 @@ function renderStatusBadge(section: SectionItem) {
   return <span className="badge badge-full">Full (0 / {section.max_enroll})</span>;
 }
 
+function renderGePills(geCodes: string[]) {
+  if (!geCodes.length) return null;
+  return (
+    <div className="ge-list" aria-label="General Education areas">
+      {geCodes.map((code) => (
+        <span key={code} className="ge-pill">
+          {code}
+        </span>
+      ))}
+    </div>
+  );
+}
+
 export default function SearchPage() {
   const [quarters, setQuarters] = useState<string[]>(["20271"]);
   const [departments, setDepartments] = useState<string[]>([]);
+  const [geCodes, setGeCodes] = useState<GeCodeItem[]>([]);
+  const [courseSuggestions, setCourseSuggestions] = useState<CourseItem[]>([]);
 
+  const [viewMode, setViewMode] = useState<ViewMode>("courses");
   const [filters, setFilters] = useState<FilterState>(DEFAULT_FILTERS);
   const [offset, setOffset] = useState(0);
-  const [result, setResult] = useState<SectionsResponse | null>(null);
+  const [sectionsResult, setSectionsResult] = useState<SectionsResponse | null>(null);
+  const [coursesResult, setCoursesResult] = useState<CoursesResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
 
@@ -134,33 +227,25 @@ export default function SearchPage() {
   const [alertError, setAlertError] = useState<string | null>(null);
   const [alertSuccess, setAlertSuccess] = useState<string | null>(null);
 
-  const fetchSections = useCallback(
-    async (active: FilterState, targetOffset: number) => {
-      const params = new URLSearchParams({
-        quarter: active.quarter,
-        limit: String(PAGE_SIZE),
-        offset: String(targetOffset),
-      });
-      if (active.q.trim()) params.set("q", active.q.trim());
-      if (active.dept.trim()) params.set("dept", active.dept.trim());
-      if (active.level) params.set("level", active.level);
-      if (active.startAfter) params.set("start_after", active.startAfter);
-      if (active.endBefore) params.set("end_before", active.endBefore);
-      if (active.instructor.trim()) params.set("instructor", active.instructor.trim());
-      if (active.onlyOpen) params.set("only_open", "true");
-      for (const day of active.excludeDays) {
-        params.append("exclude_days", day);
-      }
+  const runSearch = useCallback(
+    async (mode: ViewMode, active: FilterState, targetOffset: number) => {
+      const endpoint = mode === "courses" ? "courses" : "sections";
+      const params = buildSearchParams(active, targetOffset);
 
       setLoading(true);
       setError(null);
       try {
-        const res = await fetch(`${API_BASE_URL}/sections?${params.toString()}`);
+        const res = await fetch(`${API_BASE_URL}/${endpoint}?${params.toString()}`);
         if (!res.ok) {
           throw new Error(`Search request failed (${res.status})`);
         }
-        const data: SectionsResponse = await res.json();
-        setResult(data);
+        if (mode === "courses") {
+          const data: CoursesResponse = await res.json();
+          setCoursesResult(data);
+        } else {
+          const data: SectionsResponse = await res.json();
+          setSectionsResult(data);
+        }
         setOffset(targetOffset);
       } catch (err) {
         setError(
@@ -179,20 +264,23 @@ export default function SearchPage() {
     let active = true;
     async function loadMeta() {
       try {
-        const [qRes, dRes] = await Promise.all([
+        const [qRes, dRes, gRes] = await Promise.all([
           fetch(`${API_BASE_URL}/quarters`),
           fetch(`${API_BASE_URL}/departments?quarter=${encodeURIComponent(filters.quarter)}`),
+          fetch(`${API_BASE_URL}/ge-codes?quarter=${encodeURIComponent(filters.quarter)}`),
         ]);
         if (!active) return;
         if (qRes.ok) {
           const qData: { quarters: string[] } = await qRes.json();
-          if (qData.quarters.length > 0) {
-            setQuarters(qData.quarters);
-          }
+          if (qData.quarters.length > 0) setQuarters(qData.quarters);
         }
         if (dRes.ok) {
           const dData: { departments: string[] } = await dRes.json();
           setDepartments(dData.departments);
+        }
+        if (gRes.ok) {
+          const gData: { ge_codes: GeCodeItem[] } = await gRes.json();
+          setGeCodes(gData.ge_codes);
         }
       } catch {
         // Metadata load failures surface in the main search error banner if API is down.
@@ -205,8 +293,33 @@ export default function SearchPage() {
   }, [filters.quarter]);
 
   useEffect(() => {
-    fetchSections(DEFAULT_FILTERS, 0);
-  }, [fetchSections]);
+    let active = true;
+    async function loadCourseSuggestions() {
+      const params = new URLSearchParams({
+        quarter: filters.quarter,
+        limit: "250",
+        offset: "0",
+      });
+      if (filters.dept.trim()) params.set("dept", filters.dept.trim());
+      if (filters.ge) params.append("ge", filters.ge);
+      try {
+        const res = await fetch(`${API_BASE_URL}/courses?${params.toString()}`);
+        if (!active || !res.ok) return;
+        const data: CoursesResponse = await res.json();
+        setCourseSuggestions(data.courses);
+      } catch {
+        // Autocomplete is progressive enhancement.
+      }
+    }
+    loadCourseSuggestions();
+    return () => {
+      active = false;
+    };
+  }, [filters.quarter, filters.dept, filters.ge]);
+
+  useEffect(() => {
+    runSearch("courses", DEFAULT_FILTERS, 0);
+  }, [runSearch]);
 
   function toggleExcludedDay(day: string) {
     setFilters((prev) => ({
@@ -219,13 +332,31 @@ export default function SearchPage() {
 
   function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    fetchSections(filters, 0);
+    runSearch(viewMode, filters, 0);
   }
 
   function handleReset() {
     const reset: FilterState = { ...DEFAULT_FILTERS, quarter: filters.quarter };
     setFilters(reset);
-    fetchSections(reset, 0);
+    runSearch(viewMode, reset, 0);
+  }
+
+  function handleSwitchMode(nextMode: ViewMode) {
+    setViewMode(nextMode);
+    runSearch(nextMode, filters, 0);
+  }
+
+  function handleInspectCourse(courseId: string) {
+    const nextFilters: FilterState = { ...filters, courseId };
+    setFilters(nextFilters);
+    setViewMode("sections");
+    runSearch("sections", nextFilters, 0);
+  }
+
+  function handleClearCourseFilter() {
+    const nextFilters: FilterState = { ...filters, courseId: "" };
+    setFilters(nextFilters);
+    runSearch(viewMode, nextFilters, 0);
   }
 
   function openAlertDialog(section: SectionItem) {
@@ -278,9 +409,16 @@ export default function SearchPage() {
     }
   }
 
-  const total = result?.total ?? 0;
-  const shownStart = total === 0 ? 0 : offset + 1;
-  const shownEnd = Math.min(offset + (result?.sections.length ?? 0), total);
+  const activeTotal =
+    viewMode === "courses"
+      ? (coursesResult?.total ?? 0)
+      : (sectionsResult?.total ?? 0);
+  const activeCount =
+    viewMode === "courses"
+      ? (coursesResult?.courses.length ?? 0)
+      : (sectionsResult?.sections.length ?? 0);
+  const shownStart = activeTotal === 0 ? 0 : offset + 1;
+  const shownEnd = Math.min(offset + activeCount, activeTotal);
 
   return (
     <>
@@ -292,17 +430,17 @@ export default function SearchPage() {
         <div className="container header-inner">
           <span className="brand">SeatWatch</span>
           <p className="brand-subtitle">
-            UCSB cached course search &amp; live seat alerts
+            UCSB course directory, GE finder &amp; seat alerts
           </p>
         </div>
       </header>
 
       <main className="container main-content">
         <h1 id="main-content" tabIndex={-1} className="page-title">
-          Search UCSB Sections
+          Browse &amp; Search UCSB Classes
         </h1>
         <p className="page-intro">
-          Filter cached UCSB sections by department, course level, meeting times, and open seats.
+          Browse the full quarter catalog or filter by department, GE requirement, level, and meeting times.
         </p>
 
         <search className="filter-card">
@@ -327,6 +465,26 @@ export default function SearchPage() {
               </div>
 
               <div className="field">
+                <label htmlFor="ge">GE requirement</label>
+                <select
+                  id="ge"
+                  name="ge"
+                  value={filters.ge}
+                  onChange={(e) =>
+                    setFilters((prev) => ({ ...prev, ge: e.target.value }))
+                  }
+                >
+                  <option value="">All courses (no GE filter)</option>
+                  <option value="ANY">Any GE course</option>
+                  {geCodes.map((item) => (
+                    <option key={item.code} value={item.code}>
+                      {formatGeLabel(item)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="field">
                 <label htmlFor="dept">Department</label>
                 <input
                   id="dept"
@@ -337,7 +495,7 @@ export default function SearchPage() {
                   onChange={(e) =>
                     setFilters((prev) => ({ ...prev, dept: e.target.value }))
                   }
-                  placeholder="e.g. MATH, CMPSC"
+                  placeholder="e.g. MATH, CMPSC, ANTH"
                   autoCorrect="off"
                   autoCapitalize="none"
                   spellCheck={false}
@@ -355,15 +513,23 @@ export default function SearchPage() {
                   id="q"
                   name="q"
                   type="search"
+                  list="course-options"
                   value={filters.q}
                   onChange={(e) =>
-                    setFilters((prev) => ({ ...prev, q: e.target.value }))
+                    setFilters((prev) => ({ ...prev, q: e.target.value, courseId: "" }))
                   }
-                  placeholder="e.g. 108A, linear algebra"
+                  placeholder="Type to browse or enter code"
                   autoCorrect="off"
                   autoCapitalize="none"
                   spellCheck={false}
                 />
+                <datalist id="course-options">
+                  {courseSuggestions.map((course) => (
+                    <option key={course.course_id} value={course.course_id}>
+                      {course.title}
+                    </option>
+                  ))}
+                </datalist>
               </div>
 
               <div className="field">
@@ -469,7 +635,11 @@ export default function SearchPage() {
 
             <div className="actions-row">
               <button type="submit" className="btn-primary" disabled={loading}>
-                {loading ? "Searching..." : "Search sections"}
+                {loading
+                  ? "Searching..."
+                  : viewMode === "courses"
+                  ? "Filter courses"
+                  : "Search sections"}
               </button>
               <button type="button" className="btn-secondary" onClick={handleReset}>
                 Clear filters
@@ -485,10 +655,47 @@ export default function SearchPage() {
         )}
 
         <div className="status-bar">
+          <div className="actions-row">
+            <div className="view-tabs" role="group" aria-label="Catalog view">
+              <button
+                type="button"
+                className="view-tab"
+                aria-pressed={viewMode === "courses"}
+                onClick={() => handleSwitchMode("courses")}
+              >
+                Browse Courses
+              </button>
+              <button
+                type="button"
+                className="view-tab"
+                aria-pressed={viewMode === "sections"}
+                onClick={() => handleSwitchMode("sections")}
+              >
+                All Sections
+              </button>
+            </div>
+
+            {filters.courseId && (
+              <span className="course-chip">
+                Course: {filters.courseId}
+                <button
+                  type="button"
+                  className="chip-clear"
+                  onClick={handleClearCourseFilter}
+                  aria-label={`Clear course filter ${filters.courseId}`}
+                >
+                  ×
+                </button>
+              </span>
+            )}
+          </div>
+
           <p className="status-text" aria-live="polite">
             {loading
-              ? "Loading sections..."
-              : `Showing ${shownStart}–${shownEnd} of ${total} matching sections`}
+              ? "Loading catalog..."
+              : `Showing ${shownStart}–${shownEnd} of ${activeTotal} ${
+                  viewMode === "courses" ? "courses" : "sections"
+                }`}
           </p>
         </div>
 
@@ -498,99 +705,161 @@ export default function SearchPage() {
           aria-labelledby="results-caption"
           className="table-wrapper"
         >
-          <table>
-            <caption id="results-caption">Matching UCSB Sections</caption>
-            <thead>
-              <tr>
-                <th scope="col">Course</th>
-                <th scope="col">Section</th>
-                <th scope="col">Enroll Code</th>
-                <th scope="col">Days &amp; Time</th>
-                <th scope="col">Instructor</th>
-                <th scope="col">Seats</th>
-                <th scope="col">Alert</th>
-              </tr>
-            </thead>
-            <tbody>
-              {!loading && result?.sections.length === 0 ? (
+          {viewMode === "courses" ? (
+            <table>
+              <caption id="results-caption">Course Directory</caption>
+              <thead>
                 <tr>
-                  <td colSpan={7}>
-                    No cached sections matched those filters. Try widening your time or day filters.
-                  </td>
+                  <th scope="col">Course</th>
+                  <th scope="col">GE Areas</th>
+                  <th scope="col">Level</th>
+                  <th scope="col">Units</th>
+                  <th scope="col">Sections</th>
+                  <th scope="col">Action</th>
                 </tr>
-              ) : (
-                result?.sections.map((section) => {
-                  const isFullWatchable =
-                    !section.course_cancelled &&
-                    !section.class_closed &&
-                    section.max_enroll !== null &&
-                    section.open_seats === 0;
-
-                  return (
-                    <tr key={`${section.quarter}-${section.enroll_code}`}>
+              </thead>
+              <tbody>
+                {!loading && coursesResult?.courses.length === 0 ? (
+                  <tr>
+                    <td colSpan={6}>
+                      No courses matched those filters. Try widening your GE, department, or time filters.
+                    </td>
+                  </tr>
+                ) : (
+                  coursesResult?.courses.map((course) => (
+                    <tr key={`${course.quarter}-${course.course_id}`}>
                       <th scope="row">
-                        {section.course_id}
-                        <span className="course-sub">{section.title}</span>
+                        {course.course_id}
+                        <span className="course-sub">{course.title}</span>
                       </th>
-                      <td data-label="Section">
-                        {section.section_code}
-                        {section.instruction_type ? ` (${section.instruction_type})` : ""}
+                      <td data-label="GE Areas">
+                        {course.ge_codes.length > 0 ? renderGePills(course.ge_codes) : "—"}
                       </td>
-                      <td data-label="Enroll Code" className="mono">
-                        {section.enroll_code}
+                      <td data-label="Level">{course.level}</td>
+                      <td data-label="Units">
+                        {course.units !== null ? course.units.toFixed(1) : "—"}
                       </td>
-                      <td data-label="Days & Time">{section.times}</td>
-                      <td data-label="Instructor">{section.instructor}</td>
-                      <td data-label="Seats">{renderStatusBadge(section)}</td>
-                      <td data-label="Alert">
-                        {isFullWatchable ? (
-                          <button
-                            type="button"
-                            className="btn-alert"
-                            onClick={() => openAlertDialog(section)}
-                            aria-label={`Alert me for ${section.course_id} section ${section.section_code}`}
-                          >
-                            Alert me
-                          </button>
-                        ) : section.open_seats > 0 ? (
-                          <a
-                            href="https://my.sa.ucsb.edu/gold/"
-                            target="_blank"
-                            rel="noreferrer"
-                            className="gold-link"
-                          >
-                            Register on GOLD
-                          </a>
-                        ) : (
-                          "—"
-                        )}
+                      <td data-label="Sections">
+                        <span
+                          className={
+                            course.open_sections > 0
+                              ? "badge badge-open"
+                              : "badge badge-full"
+                          }
+                        >
+                          {course.open_sections} / {course.section_count} open
+                        </span>
+                      </td>
+                      <td data-label="Action">
+                        <button
+                          type="button"
+                          className="btn-alert"
+                          onClick={() => handleInspectCourse(course.course_id)}
+                        >
+                          View sections ({course.section_count})
+                        </button>
                       </td>
                     </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
+                  ))
+                )}
+              </tbody>
+            </table>
+          ) : (
+            <table>
+              <caption id="results-caption">Matching UCSB Sections</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Course</th>
+                  <th scope="col">Section</th>
+                  <th scope="col">Enroll Code</th>
+                  <th scope="col">Days &amp; Time</th>
+                  <th scope="col">Instructor</th>
+                  <th scope="col">Seats</th>
+                  <th scope="col">Alert</th>
+                </tr>
+              </thead>
+              <tbody>
+                {!loading && sectionsResult?.sections.length === 0 ? (
+                  <tr>
+                    <td colSpan={7}>
+                      No cached sections matched those filters. Try widening your time or day filters.
+                    </td>
+                  </tr>
+                ) : (
+                  sectionsResult?.sections.map((section) => {
+                    const isFullWatchable =
+                      !section.course_cancelled &&
+                      !section.class_closed &&
+                      section.max_enroll !== null &&
+                      section.open_seats === 0;
+
+                    return (
+                      <tr key={`${section.quarter}-${section.enroll_code}`}>
+                        <th scope="row">
+                          {section.course_id}
+                          <span className="course-sub">{section.title}</span>
+                          {renderGePills(section.ge_codes)}
+                        </th>
+                        <td data-label="Section">
+                          {section.section_code}
+                          {section.instruction_type ? ` (${section.instruction_type})` : ""}
+                        </td>
+                        <td data-label="Enroll Code" className="mono">
+                          {section.enroll_code}
+                        </td>
+                        <td data-label="Days & Time">{section.times}</td>
+                        <td data-label="Instructor">{section.instructor}</td>
+                        <td data-label="Seats">{renderStatusBadge(section)}</td>
+                        <td data-label="Alert">
+                          {isFullWatchable ? (
+                            <button
+                              type="button"
+                              className="btn-alert"
+                              onClick={() => openAlertDialog(section)}
+                              aria-label={`Alert me for ${section.course_id} section ${section.section_code}`}
+                            >
+                              Alert me
+                            </button>
+                          ) : section.open_seats > 0 ? (
+                            <a
+                              href="https://my.sa.ucsb.edu/gold/"
+                              target="_blank"
+                              rel="noreferrer"
+                              className="gold-link"
+                            >
+                              Register on GOLD
+                            </a>
+                          ) : (
+                            "—"
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          )}
         </div>
 
-        {total > PAGE_SIZE && (
+        {activeTotal > PAGE_SIZE && (
           <div className="pagination-row">
             <button
               type="button"
               className="btn-secondary"
               disabled={loading || offset === 0}
-              onClick={() => fetchSections(filters, Math.max(0, offset - PAGE_SIZE))}
+              onClick={() => runSearch(viewMode, filters, Math.max(0, offset - PAGE_SIZE))}
             >
               Previous page
             </button>
             <span className="status-text">
-              Page {Math.floor(offset / PAGE_SIZE) + 1} of {Math.ceil(total / PAGE_SIZE)}
+              Page {Math.floor(offset / PAGE_SIZE) + 1} of {Math.ceil(activeTotal / PAGE_SIZE)}
             </span>
             <button
               type="button"
               className="btn-secondary"
-              disabled={loading || offset + PAGE_SIZE >= total}
-              onClick={() => fetchSections(filters, offset + PAGE_SIZE)}
+              disabled={loading || offset + PAGE_SIZE >= activeTotal}
+              onClick={() => runSearch(viewMode, filters, offset + PAGE_SIZE)}
             >
               Next page
             </button>
