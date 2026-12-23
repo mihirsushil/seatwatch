@@ -7,7 +7,7 @@ import re
 from dataclasses import dataclass
 from datetime import UTC, datetime, time
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 import psycopg
 
@@ -41,6 +41,8 @@ class NormalizedSection:
     time_locations: list[dict[str, Any]]
     ge_codes: list[str]
     units: Decimal | None
+    online_course: bool
+    delivery_mode: Literal["in_person", "online", "hybrid"]
     enrolled_total: int | None
     max_enroll: int | None
     open_seats: int
@@ -145,6 +147,9 @@ def normalize_schedule(
             slot_label = f"{begin.strftime('%H:%M')}-{end.strftime('%H:%M')}"
         elif slot_days:
             slot_label = slot_days
+        elif normalize_whitespace(loc.get("building")).upper() == "ON":
+            room = normalize_whitespace(loc.get("room")).upper()
+            slot_label = "Online (Async)" if room == "ASYNC" else "Online"
         else:
             continue
 
@@ -185,6 +190,25 @@ def compute_open_seats(
         return 0
     enrolled = 0 if enrolled_total is None else enrolled_total
     return max(0, max_enroll - enrolled)
+
+
+def classify_delivery_mode(
+    time_locations: list[dict[str, Any]] | None,
+    *,
+    online_course: bool,
+) -> Literal["in_person", "online", "hybrid"]:
+    """Classify a section as in_person, online, or hybrid from UCSB metadata."""
+    locations = [loc for loc in (time_locations or []) if isinstance(loc, dict)]
+    buildings = [normalize_whitespace(loc.get("building")).upper() for loc in locations]
+    has_online_loc = any(b == "ON" for b in buildings)
+    has_physical_loc = any(b and b != "ON" for b in buildings)
+
+    has_online = bool(online_course) or has_online_loc
+    if has_online and has_physical_loc:
+        return "hybrid"
+    if has_online:
+        return "online"
+    return "in_person"
 
 
 def _is_truthy_flag(raw: Any) -> bool:
@@ -239,6 +263,11 @@ def normalize_classes_payload(
             ]
             days, begin_time, end_time, times_text = normalize_schedule(time_locations)
             instructor = extract_primary_instructor(instructors)
+            online_course = bool(course.get("onLineCourse"))
+            delivery_mode = classify_delivery_mode(
+                time_locations,
+                online_course=online_course,
+            )
             class_closed = _is_truthy_flag(section.get("classClosed"))
             course_cancelled = _is_truthy_flag(section.get("courseCancelled"))
             enrolled_total = section.get("enrolledTotal")
@@ -274,6 +303,8 @@ def normalize_classes_payload(
                 time_locations=time_locations,
                 ge_codes=ge_codes,
                 units=units,
+                online_course=online_course,
+                delivery_mode=delivery_mode,
                 enrolled_total=enrolled_total,
                 max_enroll=max_enroll,
                 open_seats=open_seats,
@@ -290,14 +321,14 @@ UPSERT_SECTION_SQL = """
 INSERT INTO sections (
     quarter, enroll_code, course_id, dept, course_number, course_num_int, level,
     title, description, section_code, instruction_type, days, begin_time, end_time,
-    times, instructor, instructors, time_locations, ge_codes, units, max_enroll,
-    class_closed, course_cancelled, synced_at
+    times, instructor, instructors, time_locations, ge_codes, units, online_course,
+    delivery_mode, max_enroll, class_closed, course_cancelled, synced_at
 )
 VALUES (
     %s, %s, %s, %s, %s, %s, %s,
     %s, %s, %s, %s, %s, %s, %s,
     %s, %s, %s::jsonb, %s::jsonb, %s, %s, %s,
-    %s, %s, %s
+    %s, %s, %s, %s, %s
 )
 ON CONFLICT (quarter, enroll_code) DO UPDATE SET
     course_id = EXCLUDED.course_id,
@@ -318,6 +349,8 @@ ON CONFLICT (quarter, enroll_code) DO UPDATE SET
     time_locations = EXCLUDED.time_locations,
     ge_codes = EXCLUDED.ge_codes,
     units = EXCLUDED.units,
+    online_course = EXCLUDED.online_course,
+    delivery_mode = EXCLUDED.delivery_mode,
     max_enroll = EXCLUDED.max_enroll,
     class_closed = EXCLUDED.class_closed,
     course_cancelled = EXCLUDED.course_cancelled,
@@ -356,6 +389,8 @@ def upsert_sections_and_snapshots(
             json.dumps(sec.time_locations),
             sec.ge_codes,
             sec.units,
+            sec.online_course,
+            sec.delivery_mode,
             sec.max_enroll,
             sec.class_closed,
             sec.course_cancelled,

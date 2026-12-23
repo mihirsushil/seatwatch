@@ -7,6 +7,7 @@ from datetime import UTC, datetime, time
 import httpx
 
 from seatwatch.catalog_sync import (
+    classify_delivery_mode,
     compute_open_seats,
     extract_primary_instructor,
     normalize_classes_payload,
@@ -60,6 +61,12 @@ def test_normalize_schedule_and_instructor() -> None:
     assert text == "TR 12:30-13:45; F 14:00-14:50"
 
     assert normalize_schedule([]) == ("", None, None, "TBA")
+    assert normalize_schedule([{"building": "ON", "room": "ASYNC"}]) == (
+        "",
+        None,
+        None,
+        "Online (Async)",
+    )
     assert extract_primary_instructor(
         [
             {"instructor": "TA ONE", "functionCode": "Teaching but not in charge"},
@@ -105,6 +112,28 @@ def test_compute_open_seats_handles_null_closed_and_overenrolled() -> None:
             course_cancelled=False,
         )
         == 0
+    )
+
+
+def test_classify_delivery_mode_handles_in_person_online_and_hybrid() -> None:
+    assert classify_delivery_mode([{"building": "WEBB", "room": "1100"}], online_course=False) == (
+        "in_person"
+    )
+    assert classify_delivery_mode([{"building": "ON", "room": "ASYNC"}], online_course=True) == (
+        "online"
+    )
+    assert classify_delivery_mode([{"building": "ON", "room": "LINE"}], online_course=False) == (
+        "online"
+    )
+    assert (
+        classify_delivery_mode(
+            [{"building": "HSSB", "room": "2251"}, {"building": "ON", "room": "ASYNC"}],
+            online_course=False,
+        )
+        == "hybrid"
+    )
+    assert classify_delivery_mode([{"building": "BUCHN", "room": "1930"}], online_course=True) == (
+        "hybrid"
     )
 
 
