@@ -20,6 +20,7 @@ from seatwatch.db import apply_migrations, create_pool
 from seatwatch.email_sender import (
     EmailSender,
     EmailSendError,
+    FileOutboxEmailSender,
     build_email_sender,
     build_verification_email,
 )
@@ -345,10 +346,17 @@ def create_app(
                     status_code=502,
                     detail=f"Watch saved, but failed to send confirmation email: {exc}",
                 ) from exc
-            message = (
-                f"Check {result.email} for a one-click confirmation link to activate "
-                f"alerts for {result.course_id} ({result.enroll_code})."
-            )
+            if isinstance(sender, FileOutboxEmailSender):
+                message = (
+                    f"Watch saved in demo mode for {result.course_id} ({result.enroll_code}). "
+                    "Live email delivery is off (no Resend sender domain configured), so no "
+                    "confirmation email was sent to your inbox."
+                )
+            else:
+                message = (
+                    f"Check {result.email} for a one-click confirmation link to activate "
+                    f"alerts for {result.course_id} ({result.enroll_code})."
+                )
         else:
             message = (
                 f"Alert active for {result.course_id} ({result.enroll_code}). "
