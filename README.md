@@ -1,8 +1,33 @@
 # SeatWatch
 
-UCSB class search and seat-availability alert service (unofficial student project; not affiliated with or endorsed by UCSB).
+UCSB class search, GE finder, and seat-availability alert service (unofficial student project; not affiliated with or endorsed by UCSB).
 
-## Local Setup (Weeks 1–3)
+## Architecture
+
+- **Frontend (`web/`):** Next.js (React + TypeScript) deployed on Vercel. Supports course-directory browsing, GE area filtering, in-person / online / hybrid delivery-mode filtering, schedule/instructor filters, and a seat-alert modal.
+- **API (`seatwatch/api.py`):** FastAPI querying PostgreSQL (catalog + latest space snapshots) and writing watch signups.
+- **Database (`migrations/`):** PostgreSQL schema storing cached quarter sections, time-series `space_snapshots`, verified `users`, `watches`, and `alerts`.
+- **Alert Workers (`scripts/run_poller.py`, `scripts/run_notifier.py`):** Poll UCSB `classspaceavailability`, enqueue `0 -> >0` seat openings in Redis, and deliver email alerts (via Resend or local JSONL outbox).
+
+## Cloud Deployment ($0 Free Tier Setup)
+
+You can host the search and catalog demo for free with **Neon** (Postgres), **Render** (FastAPI API), and **Vercel** (Next.js frontend):
+
+1. **Create a Neon Postgres project** at [neon.tech](https://neon.tech) and copy its connection string (`DATABASE_URL`).
+2. **Seed Neon from your local checkout** (applies SQL migrations and syncs UCSB Winter `20271`):
+   ```zsh
+   DATABASE_URL="postgresql://..." .venv/bin/python scripts/sync_catalog.py --quarter 20271
+   ```
+3. **Deploy the FastAPI backend on Render** using the included [Dockerfile](Dockerfile) and [render.yaml](render.yaml) (Web Service, `/health` check):
+   - Set `DATABASE_URL` (Neon URL) and `UCSB_API_KEY`.
+   - Set `CORS_ORIGINS` and `WEB_BASE_URL` to your Vercel URL once Step 4 completes, and `APP_BASE_URL` to your Render URL.
+   - *(Optional for live emails)* Set `RESEND_API_KEY` and a verified `EMAIL_FROM` domain; when omitted, watch requests run in demo mode and write to the local outbox instead of sending emails.
+4. **Deploy the Next.js frontend on Vercel**:
+   - Import this repository with **Root Directory** set to `web`.
+   - Set `NEXT_PUBLIC_API_URL` to your Render service URL (no trailing slash).
+5. **Update Render CORS**: set `CORS_ORIGINS` and `WEB_BASE_URL` on Render to your live `https://...vercel.app` domain and redeploy.
+
+## Local Setup
 
 1. Create a Python virtual environment and install dependencies:
    ```zsh

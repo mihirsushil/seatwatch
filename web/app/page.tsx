@@ -241,6 +241,7 @@ export default function SearchPage() {
   const [sectionsResult, setSectionsResult] = useState<SectionsResponse | null>(null);
   const [coursesResult, setCoursesResult] = useState<CoursesResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [slowLoading, setSlowLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const dialogRef = useRef<HTMLDialogElement>(null);
@@ -345,6 +346,15 @@ export default function SearchPage() {
   useEffect(() => {
     runSearch("courses", DEFAULT_FILTERS, 0);
   }, [runSearch]);
+
+  useEffect(() => {
+    if (!loading) {
+      setSlowLoading(false);
+      return;
+    }
+    const timer = window.setTimeout(() => setSlowLoading(true), 4000);
+    return () => window.clearTimeout(timer);
+  }, [loading]);
 
   function toggleExcludedDay(day: string) {
     setFilters((prev) => ({
@@ -698,7 +708,8 @@ export default function SearchPage() {
 
         {error && (
           <div role="alert" className="alert-error">
-            {error} — make sure FastAPI is running at <span className="mono">{API_BASE_URL}</span>.
+            {error} — could not reach the SeatWatch API (
+            <span className="mono">{API_BASE_URL}</span>). If the free API server just woke up, wait a few seconds and retry.
           </div>
         )}
 
@@ -740,7 +751,9 @@ export default function SearchPage() {
 
           <p className="status-text" aria-live="polite">
             {loading
-              ? "Loading catalog..."
+              ? slowLoading
+                ? "Waking up API server (free tier can take ~30s on first visit)..."
+                : "Loading catalog..."
               : `Showing ${shownStart}–${shownEnd} of ${activeTotal} ${
                   viewMode === "courses" ? "courses" : "sections"
                 }`}

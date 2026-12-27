@@ -11,12 +11,15 @@ from psycopg_pool import ConnectionPool
 DEFAULT_MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "migrations"
 
 
-def create_pool(database_url: str, *, min_size: int = 1, max_size: int = 10) -> ConnectionPool:
-    """Create a psycopg connection pool configured for dict-row queries."""
+def create_pool(database_url: str, *, min_size: int = 0, max_size: int = 10) -> ConnectionPool:
+    """Create a psycopg connection pool with liveness checks for serverless Postgres."""
     return ConnectionPool(
         conninfo=database_url,
         min_size=min_size,
         max_size=max_size,
+        max_idle=180.0,
+        timeout=20.0,
+        check=ConnectionPool.check_connection,
         kwargs={"row_factory": dict_row},
         open=True,
     )
@@ -32,7 +35,7 @@ def apply_migrations(
     migration_files = sorted(target_dir.glob("*.sql"))
     applied: list[str] = []
 
-    with psycopg.connect(database_url) as conn:
+    with psycopg.connect(database_url, connect_timeout=15) as conn:
         with conn.cursor() as cur:
             cur.execute(
                 """

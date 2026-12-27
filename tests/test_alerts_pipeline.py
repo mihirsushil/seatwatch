@@ -6,6 +6,7 @@ import os
 import uuid
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from urllib.parse import urlparse, urlunparse
 
 import httpx
@@ -392,3 +393,23 @@ def test_notifier_retries_only_failed_watchers_and_moves_exhausted_to_dlq(
         assert direct.skipped_duplicate == 1
         assert direct.sent == 1
     assert [m.to for m in clean_sender.sent] == ["flaky@ucsb.edu"]
+
+
+def test_post_watch_without_resend_uses_demo_outbox_message(
+    pg_url: str,
+    tmp_path: Path,
+) -> None:
+    _seed_full_math_section(pg_url)
+    outbox = tmp_path / "outbox.jsonl"
+    app = create_app(Settings(database_url=pg_url, outbox_path=outbox))
+
+    with TestClient(app) as client:
+        res = client.post(
+            "/watches",
+            json={"email": "demo@ucsb.edu", "quarter": "20271", "enroll_code": "29041"},
+        )
+        assert res.status_code == 201
+        assert "demo mode" in res.json()["message"].lower()
+
+    assert outbox.exists()
+    assert "demo@ucsb.edu" in outbox.read_text(encoding="utf-8")
