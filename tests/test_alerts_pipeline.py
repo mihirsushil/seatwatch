@@ -20,7 +20,7 @@ from seatwatch.api import create_app
 from seatwatch.catalog_sync import sync_quarter_catalog
 from seatwatch.config import Settings
 from seatwatch.db import apply_migrations
-from seatwatch.email_sender import MemoryEmailSender
+from seatwatch.email_sender import MemoryEmailSender, build_seat_alert_email
 from seatwatch.notifier import process_alert_job, run_notifier_once
 from seatwatch.poller import WatchedSection, detect_openings_and_changes, run_poller_cycle
 from seatwatch.queue import RedisAlertQueue, SeatOpenJob
@@ -58,7 +58,8 @@ def pg_url() -> Iterator[str]:
     with psycopg.connect(test_url) as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "TRUNCATE TABLE alerts, watches, users, space_snapshots, sections RESTART IDENTITY"
+                "TRUNCATE TABLE alerts, watches, users, space_snapshots, poller_state, sections "
+                "RESTART IDENTITY"
             )
         conn.commit()
     yield test_url
@@ -106,7 +107,8 @@ def test_detect_openings_and_changes_handles_transitions_and_closed_guard() -> N
             "29066": (10, 25),    # 5 -> 15 already open, no alert
             "29074": (25, 25),    # 1 -> 0 closed, no alert
             "00455": (None, 40),  # class_closed=True -> stays 0, no alert
-            "99999": (10, 20),    # no baseline snapshot -> no alert
+            "99999": (10, 20),    # watched unseen open section -> alert
+            "88888": (10, 20),    # unwatched unseen open section -> no alert
         },
         latest_snapshots={
             "29041": (145, 145, 0),
@@ -126,10 +128,11 @@ def test_detect_openings_and_changes_handles_transitions_and_closed_guard() -> N
         },
     )
 
-    assert len(snapshots) == 5
+    assert len(snapshots) == 6
     assert [(job.enroll_code, job.new_open_seats) for job in jobs] == [
         ("29041", 1),
         ("29058", 1),
+        ("99999", 10),
     ]
 
 
@@ -272,6 +275,7 @@ def test_end_to_end_watch_confirm_poll_flicker_and_unsubscribe(
         assert len(sender.sent) == 2
         alert_msg = sender.sent[1]
         assert "1 seat open in MATH 2B" in alert_msg.subject
+        assert "1 seat is open now in MATH 2B" in alert_msg.text
         assert "https://my.sa.ucsb.edu/gold/" in alert_msg.text
         assert "/watches/unsubscribe?token=" in alert_msg.text
         unsub_token = alert_msg.text.split("/watches/unsubscribe?token=")[1].splitlines()[0].strip()
@@ -404,6 +408,9 @@ def test_post_watch_without_resend_uses_demo_outbox_message(
     app = create_app(Settings(database_url=pg_url, outbox_path=outbox))
 
     with TestClient(app) as client:
+        status_res = client.get("/watches/status")
+        assert status_res.status_code == 200
+        assert status_res.json() == {"live_email_enabled": False}
         res = client.post(
             "/watches",
             json={"email": "demo@ucsb.edu", "quarter": "20271", "enroll_code": "29041"},
@@ -413,3 +420,288 @@ def test_post_watch_without_resend_uses_demo_outbox_message(
 
     assert outbox.exists()
     assert "demo@ucsb.edu" in outbox.read_text(encoding="utf-8")
+
+
+def _math_2b_sync_payload(*, enrolled_total: int, max_enroll: int = 145) -> dict[str, object]:
+    return {
+        "pageNumber": 1,
+        "pageSize": 500,
+        "total": 1,
+        "classes": [
+            {
+                "quarter": "20271",
+                "courseId": "MATH      2B ",
+                "title": "CALC W/ ALG & TRIG",
+                "subjectArea": "MATH    ",
+                "objLevelCode": "U",
+                "unitsFixed": 5.0,
+                "classSections": [
+                    {
+                        "enrollCode": "29041",
+                        "section": "0100",
+                        "typeInstruction": "LEC",
+                        "enrolledTotal": enrolled_total,
+                        "maxEnroll": max_enroll,
+                        "classClosed": None,
+                        "courseCancelled": None,
+                        "timeLocations": [
+                            {"days": " T R   ", "beginTime": "12:30", "endTime": "13:45"}
+                        ],
+                        "instructors": [
+                            {"instructor": "PORTER M J", "functionCode": "Teaching and in charge"}
+                        ],
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def _math_2b_space_payload(*, enrolled_total: int, max_enroll: int = 145) -> dict[str, object]:
+    return {
+        "pageNumber": 1,
+        "pageSize": 500,
+        "total": 1,
+        "classSpaces": [
+            {
+                "courseId": "MATH 2B",
+                "classSpaceAvailabilities": [
+                    {
+                        "enrollCode": "29041",
+                        "enrolledTotal": enrolled_total,
+                        "maxEnroll": max_enroll,
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def test_catalog_sync_opening_does_not_suppress_poller_alert(
+    pg_url: str,
+    redis_queue: RedisAlertQueue,
+) -> None:
+    _seed_full_math_section(pg_url)
+    sender = MemoryEmailSender()
+    app = create_app(Settings(database_url=pg_url), email_sender=sender)
+
+    with TestClient(app) as client:
+        res = client.post(
+            "/watches",
+            json={"email": "student@ucsb.edu", "quarter": "20271", "enroll_code": "29041"},
+        )
+        assert res.status_code == 201
+        token = sender.sent[0].text.split("token=")[1].splitlines()[0].strip()
+        confirm_res = client.get("/watches/confirm", params={"token": token, "format": "json"})
+        assert confirm_res.status_code == 200
+
+    ucsb_full_space = UCSBApiClient(
+        "test-key",
+        client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, json=_math_2b_space_payload(enrolled_total=145))
+            )
+        ),
+    )
+    ucsb_open_sync = UCSBApiClient(
+        "test-key",
+        client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, json=_math_2b_sync_payload(enrolled_total=144))
+            )
+        ),
+    )
+    ucsb_open_space = UCSBApiClient(
+        "test-key",
+        client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, json=_math_2b_space_payload(enrolled_total=144))
+            )
+        ),
+    )
+
+    try:
+        with psycopg.connect(pg_url) as conn:
+            baseline = run_poller_cycle(conn, ucsb_full_space, redis_queue, "20271")
+            assert baseline.jobs_enqueued == 0
+
+            sync_quarter_catalog(conn, ucsb_open_sync, "20271")
+            opening = run_poller_cycle(conn, ucsb_open_space, redis_queue, "20271")
+            assert opening.jobs_enqueued == 1
+            assert redis_queue.depths()["queue"] == 1
+    finally:
+        ucsb_full_space.close()
+        ucsb_open_sync.close()
+        ucsb_open_space.close()
+
+
+def test_catalog_sync_updates_search_open_seats_on_resync(pg_url: str) -> None:
+    _seed_full_math_section(pg_url)
+    app = create_app(Settings(database_url=pg_url))
+
+    with TestClient(app) as client:
+        before = client.get("/sections", params={"quarter": "20271", "course_id": "MATH 2B"})
+        assert before.status_code == 200
+        assert before.json()["sections"][0]["open_seats"] == 0
+
+    ucsb_open_sync = UCSBApiClient(
+        "test-key",
+        client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, json=_math_2b_sync_payload(enrolled_total=144))
+            )
+        ),
+    )
+    try:
+        with psycopg.connect(pg_url) as conn:
+            stats = sync_quarter_catalog(conn, ucsb_open_sync, "20271")
+            assert stats.snapshots_inserted == 1
+    finally:
+        ucsb_open_sync.close()
+
+    with TestClient(app) as client:
+        after = client.get("/sections", params={"quarter": "20271", "course_id": "MATH 2B"})
+        assert after.status_code == 200
+        assert after.json()["sections"][0]["open_seats"] == 1
+
+
+def test_catalog_sync_never_modifies_poller_state(
+    pg_url: str,
+    redis_queue: RedisAlertQueue,
+) -> None:
+    _seed_full_math_section(pg_url)
+
+    with psycopg.connect(pg_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM poller_state")
+            assert cur.fetchone()[0] == 0
+
+    ucsb_full_space = UCSBApiClient(
+        "test-key",
+        client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, json=_math_2b_space_payload(enrolled_total=145))
+            )
+        ),
+    )
+    ucsb_open_sync = UCSBApiClient(
+        "test-key",
+        client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, json=_math_2b_sync_payload(enrolled_total=144))
+            )
+        ),
+    )
+    try:
+        with psycopg.connect(pg_url) as conn:
+            run_poller_cycle(conn, ucsb_full_space, redis_queue, "20271")
+            sync_quarter_catalog(conn, ucsb_open_sync, "20271")
+
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT enrolled_total, max_enroll, open_seats FROM poller_state "
+                    "WHERE quarter = '20271' AND enroll_code = '29041'"
+                )
+                assert cur.fetchone() == (145, 145, 0)
+    finally:
+        ucsb_full_space.close()
+        ucsb_open_sync.close()
+
+
+def test_migration_005_backfills_latest_snapshot_per_section(pg_url: str) -> None:
+    older = datetime(2026, 12, 26, 10, 0, tzinfo=UTC)
+    newer = datetime(2026, 12, 26, 11, 0, tzinfo=UTC)
+    with psycopg.connect(pg_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute("DROP TABLE poller_state")
+            cur.execute("DELETE FROM schema_migrations WHERE version = '005_poller_state.sql'")
+            cur.execute(
+                """
+                INSERT INTO space_snapshots (
+                    quarter, enroll_code, enrolled_total, max_enroll, open_seats, fetched_at
+                ) VALUES
+                    ('20271', '29041', 145, 145, 0, %s),
+                    ('20271', '29041', 142, 145, 3, %s)
+                """,
+                (older, newer),
+            )
+        conn.commit()
+
+    assert apply_migrations(pg_url) == ["005_poller_state.sql"]
+    assert apply_migrations(pg_url) == []
+
+    with psycopg.connect(pg_url) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT enrolled_total, max_enroll, open_seats, checked_at "
+                "FROM poller_state WHERE quarter = '20271' AND enroll_code = '29041'"
+            )
+            assert cur.fetchone() == (142, 145, 3, newer)
+
+
+def test_unseen_watched_section_open_on_first_poller_cycle_queues_alert(
+    pg_url: str,
+    redis_queue: RedisAlertQueue,
+) -> None:
+    _seed_full_math_section(pg_url)
+    sender = MemoryEmailSender()
+    app = create_app(Settings(database_url=pg_url), email_sender=sender)
+
+    with TestClient(app) as client:
+        res = client.post(
+            "/watches",
+            json={"email": "student@ucsb.edu", "quarter": "20271", "enroll_code": "29041"},
+        )
+        assert res.status_code == 201
+        token = sender.sent[0].text.split("token=")[1].splitlines()[0].strip()
+        confirm_res = client.get("/watches/confirm", params={"token": token, "format": "json"})
+        assert confirm_res.status_code == 200
+
+    ucsb_open_space = UCSBApiClient(
+        "test-key",
+        client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _: httpx.Response(200, json=_math_2b_space_payload(enrolled_total=144))
+            )
+        ),
+    )
+    try:
+        with psycopg.connect(pg_url) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM poller_state")
+                assert cur.fetchone()[0] == 0
+
+            first_poll = run_poller_cycle(conn, ucsb_open_space, redis_queue, "20271")
+            assert first_poll.jobs_enqueued == 1
+            assert redis_queue.depths()["queue"] == 1
+    finally:
+        ucsb_open_space.close()
+
+
+def test_build_seat_alert_email_uses_open_now_wording() -> None:
+    single = build_seat_alert_email(
+        to_email="student@ucsb.edu",
+        course_id="MATH 2B",
+        title="CALC W/ ALG & TRIG",
+        section_code="0100",
+        enroll_code="29041",
+        times="TR 12:30-13:45",
+        instructor="PORTER M J",
+        open_seats=1,
+        unsubscribe_url="http://127.0.0.1:8000/watches/unsubscribe?token=abc",
+    )
+    plural = build_seat_alert_email(
+        to_email="student@ucsb.edu",
+        course_id="MATH 2B",
+        title="CALC W/ ALG & TRIG",
+        section_code="0100",
+        enroll_code="29041",
+        times="TR 12:30-13:45",
+        instructor="PORTER M J",
+        open_seats=3,
+        unsubscribe_url="http://127.0.0.1:8000/watches/unsubscribe?token=abc",
+    )
+    assert "1 seat is open now in MATH 2B" in single.text
+    assert "3 seats are open now in MATH 2B" in plural.text
+    assert "just opened" not in single.text
+    assert "just opened" not in plural.text

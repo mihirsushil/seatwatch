@@ -134,6 +134,12 @@ class CreateWatchResponse(BaseModel):
     message: str
 
 
+class WatchesStatusResponse(BaseModel):
+    """Whether live email delivery is configured for seat alerts."""
+
+    live_email_enabled: bool
+
+
 def _render_status_page(*, title: str, heading: str, body: str, web_base_url: str) -> str:
     safe_title = html.escape(title)
     safe_heading = html.escape(heading)
@@ -307,6 +313,13 @@ def create_app(
             offset=offset,
         )
         return search_sections(conn, filters)
+
+    @app.get("/watches/status", response_model=WatchesStatusResponse)
+    def watches_status(request: Request) -> WatchesStatusResponse:
+        sender: EmailSender = request.app.state.email_sender
+        return WatchesStatusResponse(
+            live_email_enabled=not isinstance(sender, FileOutboxEmailSender)
+        )
 
     @app.post("/watches", response_model=CreateWatchResponse, status_code=201)
     def post_watch(

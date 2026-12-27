@@ -98,7 +98,7 @@ def detect_openings_and_changes(
             continue
 
         prev_open = prev[2] if prev is not None else None
-        if prev_open is not None and prev_open <= 0 and new_open > 0:
+        if (prev_open is None or prev_open <= 0) and new_open > 0:
             jobs.append(
                 SeatOpenJob(
                     quarter=quarter,
@@ -108,7 +108,7 @@ def detect_openings_and_changes(
                     section_code=watched.section_code,
                     times=watched.times,
                     instructor=watched.instructor,
-                    previous_open_seats=prev_open,
+                    previous_open_seats=0 if prev_open is None else prev_open,
                     new_open_seats=new_open,
                     seat_detected_at=fetched_at,
                 )
@@ -167,6 +167,18 @@ def find_watched_sections(
     return result
 
 
+def _space_map_from_rows(rows: list[Any]) -> dict[str, tuple[int | None, int | None, int]]:
+    """Build {enroll_code: (enrolled_total, max_enroll, open_seats)} from DB rows."""
+    return {
+        (row["enroll_code"] if isinstance(row, dict) else row[0]): (
+            row["enrolled_total"] if isinstance(row, dict) else row[1],
+            row["max_enroll"] if isinstance(row, dict) else row[2],
+            row["open_seats"] if isinstance(row, dict) else row[3],
+        )
+        for row in rows
+    }
+
+
 def run_poller_cycle(
     conn: psycopg.Connection[Any],
     client: UCSBApiClient,
@@ -183,6 +195,16 @@ def run_poller_cycle(
     with conn.cursor() as cur:
         cur.execute(
             """
+            SELECT enroll_code, enrolled_total, max_enroll, open_seats
+            FROM poller_state
+            WHERE quarter = %s
+            """,
+            (quarter,),
+        )
+        latest_states = _space_map_from_rows(cur.fetchall())
+
+        cur.execute(
+            """
             SELECT DISTINCT ON (enroll_code)
                 enroll_code, enrolled_total, max_enroll, open_seats
             FROM space_snapshots
@@ -191,14 +213,7 @@ def run_poller_cycle(
             """,
             (quarter,),
         )
-        latest_snapshots = {
-            (row["enroll_code"] if isinstance(row, dict) else row[0]): (
-                row["enrolled_total"] if isinstance(row, dict) else row[1],
-                row["max_enroll"] if isinstance(row, dict) else row[2],
-                row["open_seats"] if isinstance(row, dict) else row[3],
-            )
-            for row in cur.fetchall()
-        }
+        latest_snapshots = _space_map_from_rows(cur.fetchall())
 
         cur.execute(
             "SELECT enroll_code, class_closed, course_cancelled FROM sections WHERE quarter = %s",
@@ -213,29 +228,51 @@ def run_poller_cycle(
         }
 
     watched_sections = find_watched_sections(conn, quarter)
-    snapshot_rows, jobs = detect_openings_and_changes(
+    state_rows, jobs = detect_openings_and_changes(
+        quarter=quarter,
+        fetched_at=fetched_at,
+        live_spaces=live_spaces,
+        latest_snapshots=latest_states,
+        section_flags=section_flags,
+        watched_sections=watched_sections,
+    )
+    space_rows, _ = detect_openings_and_changes(
         quarter=quarter,
         fetched_at=fetched_at,
         live_spaces=live_spaces,
         latest_snapshots=latest_snapshots,
         section_flags=section_flags,
-        watched_sections=watched_sections,
+        watched_sections={},
     )
 
-    # Enqueue before committing snapshots so a crash mid-enqueue does not advance
-    # snapshot state without emitting the opening job (notifier deduplicates retries).
+    # Enqueue before committing poller_state so a crash mid-enqueue does not advance
+    # checkpoint state without emitting the opening job (notifier deduplicates retries).
     for job in jobs:
         queue.enqueue(job)
 
-    if snapshot_rows:
-        with conn.cursor() as cur:
+    with conn.cursor() as cur:
+        if state_rows:
+            cur.executemany(
+                """
+                INSERT INTO poller_state (
+                    quarter, enroll_code, enrolled_total, max_enroll, open_seats, checked_at
+                ) VALUES (%s, %s, %s, %s, %s, %s)
+                ON CONFLICT (quarter, enroll_code) DO UPDATE SET
+                    enrolled_total = EXCLUDED.enrolled_total,
+                    max_enroll = EXCLUDED.max_enroll,
+                    open_seats = EXCLUDED.open_seats,
+                    checked_at = EXCLUDED.checked_at
+                """,
+                state_rows,
+            )
+        if space_rows:
             cur.executemany(
                 """
                 INSERT INTO space_snapshots (
                     quarter, enroll_code, enrolled_total, max_enroll, open_seats, fetched_at
                 ) VALUES (%s, %s, %s, %s, %s, %s)
                 """,
-                snapshot_rows,
+                space_rows,
             )
     conn.commit()
 
@@ -243,7 +280,7 @@ def run_poller_cycle(
         quarter=quarter,
         pages_fetched=len(pages.responses),
         sections_seen=len(live_spaces),
-        snapshots_inserted=len(snapshot_rows),
+        snapshots_inserted=len(state_rows),
         watched_count=len(watched_sections),
         jobs_enqueued=len(jobs),
         fetched_at=fetched_at,

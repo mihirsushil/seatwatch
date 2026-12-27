@@ -173,9 +173,10 @@ def build_seat_alert_email(
 ) -> EmailMessage:
     """Render the seat-opened notification email with GOLD and unsubscribe links."""
     seat_word = "seat" if open_seats == 1 else "seats"
+    verb = "is" if open_seats == 1 else "are"
     subject = f"SeatWatch: {open_seats} {seat_word} open in {course_id} ({enroll_code})"
     text = (
-        f"{open_seats} {seat_word} just opened in {course_id} — {title}\n"
+        f"{open_seats} {seat_word} {verb} open now in {course_id} — {title}\n"
         f"Section: {section_code} (Enroll code: {enroll_code})\n"
         f"Time: {times}\n"
         f"Instructor: {instructor}\n\n"
