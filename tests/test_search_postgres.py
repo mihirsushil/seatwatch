@@ -57,7 +57,8 @@ def pg_url() -> Iterator[str]:
     with psycopg.connect(test_url) as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "TRUNCATE TABLE alerts, watches, users, space_snapshots, sections RESTART IDENTITY"
+                "TRUNCATE TABLE alerts, watches, users, space_snapshots, poller_state, sections "
+                "RESTART IDENTITY"
             )
         conn.commit()
     yield test_url

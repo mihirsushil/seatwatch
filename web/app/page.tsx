@@ -251,6 +251,7 @@ export default function SearchPage() {
   const [alertSubmitting, setAlertSubmitting] = useState(false);
   const [alertError, setAlertError] = useState<string | null>(null);
   const [alertSuccess, setAlertSuccess] = useState<string | null>(null);
+  const [liveEmailEnabled, setLiveEmailEnabled] = useState(false);
 
   const runSearch = useCallback(
     async (mode: ViewMode, active: FilterState, targetOffset: number) => {
@@ -289,10 +290,11 @@ export default function SearchPage() {
     let active = true;
     async function loadMeta() {
       try {
-        const [qRes, dRes, gRes] = await Promise.all([
+        const [qRes, dRes, gRes, sRes] = await Promise.all([
           fetch(`${API_BASE_URL}/quarters`),
           fetch(`${API_BASE_URL}/departments?quarter=${encodeURIComponent(filters.quarter)}`),
           fetch(`${API_BASE_URL}/ge-codes?quarter=${encodeURIComponent(filters.quarter)}`),
+          fetch(`${API_BASE_URL}/watches/status`),
         ]);
         if (!active) return;
         if (qRes.ok) {
@@ -306,6 +308,10 @@ export default function SearchPage() {
         if (gRes.ok) {
           const gData: { ge_codes: GeCodeItem[] } = await gRes.json();
           setGeCodes(gData.ge_codes);
+        }
+        if (sRes.ok) {
+          const sData: { live_email_enabled: boolean } = await sRes.json();
+          setLiveEmailEnabled(sData.live_email_enabled);
         }
       } catch {
         // Metadata load failures surface in the main search error banner if API is down.
@@ -958,7 +964,9 @@ export default function SearchPage() {
           <div className="field">
             <label htmlFor="alert-email">Email address</label>
             <span id="alert-email-hint" className="hint">
-              We&apos;ll send a one-click confirmation link. Only your email is stored.
+              {liveEmailEnabled
+                ? "We'll send a one-click confirmation link. Only your email is stored."
+                : "Alerts aren't live yet while email delivery is off. Requests are saved in demo mode only."}
             </span>
             <input
               ref={emailInputRef}
